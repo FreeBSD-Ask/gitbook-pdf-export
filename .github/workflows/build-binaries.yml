@@ -186,13 +186,13 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg_add python3 py3-pip
+            pkg_add python3 py3-pip libxml libxslt
             python3 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
-            # OpenBSD 没有 WeasyPrint/Pillow 的预编译 wheel；此非阻断平台只做
+            # OpenBSD 没有 lxml/WeasyPrint/Pillow 的预编译 wheel；此非阻断平台只做
             # CLI + EPUB/DOCX 冒烟，完整 PDF 测试由 FreeBSD job 与主测试 job 覆盖
-            python3 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx
+            python3 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx  # NOSONAR: lxml 在一次性 VM 内用系统头文件构建
             python3 mdconv.py -h > /dev/null
             mkdir -p smoke-src
             printf '# Summary\n\n* [A](a.md)\n' > smoke-src/SUMMARY.md
@@ -214,13 +214,13 @@ jobs:
         with:
           usesh: true
           prepare: |
-            /usr/sbin/pkg_add python312 py312-pip
+            /usr/sbin/pkg_add python312 py312-pip libxml2 libxslt
             python3.12 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
             # 该镜像缺 X11 库，pango/cairo 装不上；非阻断平台只做
             # CLI + EPUB/DOCX 冒烟，完整 PDF 测试由 FreeBSD job 与主测试 job 覆盖
-            python3.12 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx
+            python3.12 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx  # NOSONAR: lxml 在一次性 VM 内用系统头文件构建
             python3.12 mdconv.py -h > /dev/null
             mkdir -p smoke-src
             printf '# Summary\n\n* [A](a.md)\n' > smoke-src/SUMMARY.md

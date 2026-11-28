@@ -440,7 +440,8 @@ def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来�
     这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)  # NOSONAR: 同上，构建目录/临时目录内的已知路径
+    # 输出路径来自 CLI --output；调用方已用 _check_output_dir 拒绝危险目录。
+    fd = os.open(path, flags, 0o600)  # NOSONAR
     if 'b' in mode:
         return os.fdopen(fd, mode)
     return os.fdopen(fd, mode, encoding=encoding)
