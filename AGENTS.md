@@ -80,7 +80,7 @@ Formula rendering is **gracefully degraded**: with no usable backend the formula
 - Display formulas (`$$...$$`) → `<img class="formula-display">` (block, centered, SVG vector)
 - Inline formulas (`$...$`) → `<img class="formula-inline">` (inline, height 1.2em, SVG vector)
 - Code blocks (`` ```...``` `` and `` `...` ``) are protected from formula substitution
-- Each formula is hashed (MD5, first 12 chars) for caching — re-rendering is skipped if the SVG already exists. MathJax results use `formula_mathjax_<hash>.svg`, LaTeX keeps the historical `formula_<hash>.svg`, so switching backends never reuses the wrong file
+- Each formula is hashed (SHA-256, first 12 chars) for caching — re-rendering is skipped if the SVG already exists. MathJax results use `formula_mathjax_<hash>.svg`, LaTeX keeps the historical `formula_<hash>.svg`, so switching backends never reuses the wrong file
 - CJK-containing formulas require xelatex/lualatex with `ctex` package; pdflatex will fail for CJK. MathJax's newcm font has no CJK glyphs, so `auto` leaves those formulas raw
 - LaTeX SVG output uses `--no-fonts` in dvisvgm; MathJax uses `fontCache: 'none'` and converts `ex` dimensions to `pt` inside `render.mjs` (WeasyPrint resolves `pt` reliably)
 

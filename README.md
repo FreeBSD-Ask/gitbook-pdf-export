@@ -48,6 +48,7 @@ Windows arm64 没有可用的 GTK，只能导出 HTML、EPUB 与 Word。
 | `--bookmark-depth` | PDF 书签与目录深度，按 Markdown 标题级别计，默认 2（到 `##`） |
 | `--title` / `--author` / `--language` | 元数据，默认从 `start.html` 读取，语言默认 `zh-CN` |
 | `--no-formula` | 跳过公式渲染 |
+| `--no-remote-images` | 不下载远程图片，统一换成占位图（处理不可信文档时建议开启） |
 | `--formula-engine` | 公式后端：`auto`（默认）、`latex`、`mathjax` |
 | `-j, --workers` | 并行进程数，默认 CPU 核数（上限 16） |
 
