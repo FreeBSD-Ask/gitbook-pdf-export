@@ -14,8 +14,9 @@
 | 首次全仓深扫 | `scan-2026-11-28T06-36-29.576Z-10f9d3437eb5` | `sha256:c41feebf99564376e5e56f14bc80deae98b36235c7bbb4094e4a1220ae188d6f` | 13 high / 0 medium / 0 low；inconclusive | partial，5 个文件 |
 | 加 `focusFiles` 重扫 | `scan-2026-11-28T06-44-04.917Z-14820d3d96c8` | `sha256:fd2ab6586fe041c3f8fd13d38dac9590ba7698ac2d72d68ff1f89aa663ff1d06` | 13 high；inconclusive | partial，5 个文件 |
 | 修复后复扫 | `scan-2026-11-28T08-59-55.242Z-eb5a0d6b4c1e` | `sha256:378ce9ed8dc287fc5b5552b720c73d8846faa28c2af3e7a20c7f680242f42fca` | 12 high；inconclusive | partial，6 个文件 |
+| 适配扫描修复后复扫 | `scan-2026-11-28T17-31-15.349Z-54e25f4ad8e8` | `sha256:1ddeae4da17a22032cc6ad6c589d0c2615f6667dd8dce2692aead85cab49f9bc` | 0 finding；仍为 inconclusive | partial，7 个文件 |
 
-三次扫描的 `evidenceBoundary` 均为 `static_only_no_runtime_execution`，`verdictEffect` 均为 `none`；调用图不完整的覆盖缺口持续存在。Mimosa 只索引 Python 源文件，HTML/CSS/JavaScript/YAML/Markdown 由人工全文件审计补齐。
+四次扫描的 `evidenceBoundary` 均为 `static_only_no_runtime_execution`，`verdictEffect` 均为 `none`；调用图不完整的覆盖缺口持续存在。Mimosa 只索引 Python 源文件，HTML/CSS/JavaScript/YAML/Markdown 由人工全文件审计补齐。
 
 修复后 SSRF 身份从结果中消失，其余为同一组写入路径与公式缓存告警（行号随改动平移）。
 
@@ -163,6 +164,7 @@
 - PDF/UA-1：`tests/verapdf_cli.py final-ua.pdf -f ua1` → **PASS**
 - EPUB：`epubcheck 5.2.1` → **0 fatals / 0 errors / 0 warnings**
 - semgrep：修复后 0 findings（27 个受支持文件，332 条规则）
+- Mimosa 最终复扫：0 finding（`scan-2026-11-28T17-31-15.349Z-54e25f4ad8e8`，seal `sha256:1ddeae4d...`）；`completeness=partial`、`runStatus=inconclusive`，不能据此宣称项目安全
 - Sonar secrets：0 findings
 - 哈希固定：EPUBCheck zip/jar、veraPDF installer/jar 四个固定值与实际下载文件全部一致
 
