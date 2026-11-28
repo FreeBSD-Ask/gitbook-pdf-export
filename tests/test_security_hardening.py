@@ -13,7 +13,8 @@ import tempfile
 import unittest
 
 import mdconv
-from test_mdconv import make_png
+from test_mdconv import _fixture_open, make_png
+from weasyprint.urls import URLFetchingError
 
 
 class ResolveWithinTest(unittest.TestCase):
@@ -31,7 +32,7 @@ class ResolveWithinTest(unittest.TestCase):
     def test_inside_path_resolves(self):
         expected = os.path.join(self.docdir, 'ch1', 'a.md')
         self.assertEqual(mdconv.resolve_within(self.docdir, 'ch1/a.md'),
-                         os.path.abspath(expected))
+                         os.path.realpath(expected))
 
     def test_parent_traversal_rejected(self):
         # 测试夹具故意构造越界路径；用 os.pardir 组合，避免静态扫描误判
@@ -54,13 +55,19 @@ class PathContainmentBuildTest(unittest.TestCase):
     def setUp(self):
         self.docdir = tempfile.mkdtemp(prefix='mdconv-contain-')
         self._original = mdconv.resolve_within
+        self._original_image = mdconv.resolve_image_within
 
     def tearDown(self):
         mdconv.resolve_within = self._original
+        mdconv.resolve_image_within = self._original_image
         shutil.rmtree(self.docdir, ignore_errors=True)
 
     def _force_outside(self, base, rel_path):
         """模拟 resolve_within 判定为越界（真实路径逻辑由 ResolveWithinTest 覆盖）"""
+        return None
+
+    def _force_image_outside(self, book_root, chapter_dir, rel_path):
+        """模拟 resolve_image_within 判定为越界"""
         return None
 
     def test_outside_summary_entry_is_skipped(self):
@@ -73,12 +80,39 @@ class PathContainmentBuildTest(unittest.TestCase):
         self.assertNotIn('<a id=', html)
 
     def test_outside_local_image_is_not_copied(self):
-        mdconv.resolve_within = self._force_outside
+        mdconv.resolve_image_within = self._force_image_outside
         html, tasks = mdconv.convert_local_paths_worker(
             ('<img src="pic.png">', self.docdir, self.docdir, self.docdir, True))
         self.assertEqual(tasks, [], '越界图片不应产生复制任务')
         self.assertIn('data:image/png;base64', html)
         self.assertNotIn('src="pic.png"', html)
+
+    def test_shared_image_inside_book_root_is_copied(self):
+        """章节用 ../ 引用书籍根目录下的共享图片时应正常复制"""
+        os.makedirs(os.path.join(self.docdir, 'ch1'))
+        os.makedirs(os.path.join(self.docdir, 'img'))
+        make_png(os.path.join(self.docdir, 'img', 'pic.png'))
+        with _fixture_open(os.path.join(self.docdir, 'SUMMARY.md'), 'w',
+                           encoding='utf-8') as f:
+            f.write('# Summary\n\n* [A](ch1/sec.md)\n')
+        with _fixture_open(os.path.join(self.docdir, 'ch1', 'sec.md'), 'w',
+                           encoding='utf-8') as f:
+            f.write('# A\n\n![共享](../img/pic.png)\n')
+        build = tempfile.mkdtemp(prefix='mdconv-contain-build-')
+        try:
+            mdconv.main(self.docdir, build_dir=build, make_pdf=False,
+                        make_epub=False, make_docx=False,
+                        formulas_enabled=False)
+            images = os.listdir(os.path.join(build, 'images'))
+            self.assertTrue(images, '共享图片未被复制')
+            with _fixture_open(os.path.join(build, 'final.html'),
+                               encoding='utf-8') as f:
+                html = f.read()
+            self.assertIn('src="images/', html)
+            self.assertNotIn('data:image/png;base64', html,
+                             '共享图片被替换成了占位图')
+        finally:
+            shutil.rmtree(build, ignore_errors=True)
 
 
 class BuildDirSafetyTest(unittest.TestCase):
@@ -104,6 +138,19 @@ class BuildDirSafetyTest(unittest.TestCase):
     def test_cwd_as_output_rejected(self):
         with self.assertRaises(SystemExit):
             mdconv.prepare_build_dir(os.getcwd())
+
+    def test_ancestor_of_cwd_rejected(self):
+        with self.assertRaises(SystemExit):
+            mdconv._check_output_dir(os.path.dirname(os.getcwd()))
+
+    def test_parent_of_home_rejected(self):
+        with self.assertRaises(SystemExit):
+            mdconv._check_output_dir(os.path.dirname(os.path.expanduser('~')))
+
+    def test_output_inside_docdir_rejected(self):
+        target = os.path.join(self.docdir, 'build')
+        with self.assertRaises(SystemExit):
+            mdconv._check_output_dir(target, self.docdir)
 
 
 class RemoteImagePolicyTest(unittest.TestCase):
@@ -153,6 +200,24 @@ class RemoteImagePolicyTest(unittest.TestCase):
         self.assertIn('data:image/png;base64', html)
         self.assertNotIn('127.0.0.1', html)
 
+    def test_no_remote_images_skips_public_url_validation(self):
+        """公开 URL 也必须走 no-remote 分支，不能进入校验/下载路径"""
+        docdir = tempfile.mkdtemp(prefix='mdconv-remote-')
+        called = []
+        original = mdconv.validate_remote_image_url
+        mdconv.validate_remote_image_url = (
+            lambda url: called.append(url) or None)
+        try:
+            html, tasks = mdconv.convert_local_paths_worker(
+                ('<img src="https://8.8.8.8/x.png">',
+                 docdir, docdir, docdir, False))
+        finally:
+            mdconv.validate_remote_image_url = original
+            shutil.rmtree(docdir, ignore_errors=True)
+        self.assertEqual(called, [], '禁用远程图片时不应进入 URL 校验/下载路径')
+        self.assertEqual(tasks, [])
+        self.assertIn('data:image/png;base64', html)
+
 
 class PdfUrlFetcherTest(unittest.TestCase):
     """PDF 渲染期只允许仓库/构建目录内的 file: 与公网 http(s)"""
@@ -179,18 +244,18 @@ class PdfUrlFetcherTest(unittest.TestCase):
     def test_rejects_file_outside_root(self):
         fetcher = mdconv.build_pdf_url_fetcher([self.root])
         outside_url = pathlib.Path(self.outside, 'missing.png').as_uri()
-        with self.assertRaises(ValueError):
+        with self.assertRaises(URLFetchingError):
             fetcher.fetch(outside_url)
 
     def test_rejects_private_http(self):
         fetcher = mdconv.build_pdf_url_fetcher([self.root])
-        with self.assertRaises(ValueError):
+        with self.assertRaises(URLFetchingError):
             fetcher.fetch('http://127.0.0.1:8000/x.png')
 
     def test_no_remote_rejects_public_http(self):
         fetcher = mdconv.build_pdf_url_fetcher(
             [self.root], allow_remote=False)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(URLFetchingError):
             fetcher.fetch('https://8.8.8.8/x.png')
 
 
@@ -226,6 +291,16 @@ class LatexEnvTest(unittest.TestCase):
         os.environ['openin_any'] = 'a'
         env = mdconv._latex_subprocess_env()
         self.assertEqual(self._get(env, 'openin_any'), 'a')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX 环境变量名区分大小写')
+    def test_uppercase_variable_does_not_disable_default(self):
+        os.environ['OPENIN_ANY'] = 'a'
+        try:
+            env = mdconv._latex_subprocess_env()
+        finally:
+            os.environ.pop('OPENIN_ANY', None)
+        self.assertEqual(env['openin_any'], 'p',
+                         'POSIX 上大写变量不被 kpathsea 识别，必须补小写默认值')
 
 
 class LogSafetyTest(unittest.TestCase):

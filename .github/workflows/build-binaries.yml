@@ -186,12 +186,20 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg_add python3 py3-pip pango py3-cairoscheme libxml libxslt
+            pkg_add python3 py3-pip
             python3 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
-            python3 -m pip install --break-system-packages -c constraints.txt -r requirements.txt pypdf
-            python3 -m unittest discover -s tests -v
+            # OpenBSD 没有 WeasyPrint/Pillow 的预编译 wheel；此非阻断平台只做
+            # CLI + EPUB/DOCX 冒烟，完整 PDF 测试由 FreeBSD job 与主测试 job 覆盖
+            python3 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx
+            python3 mdconv.py -h > /dev/null
+            mkdir -p smoke-src
+            printf '# Summary\n\n* [A](a.md)\n' > smoke-src/SUMMARY.md
+            printf '# 冒烟\n\n正文。\n' > smoke-src/a.md
+            python3 mdconv.py smoke-src -o smoke-out --no-pdf --no-formula
+            test -s smoke-out/final.epub
+            test -s smoke-out/final.docx
 
   netbsd:
     name: Smoke test on NetBSD
@@ -206,12 +214,20 @@ jobs:
         with:
           usesh: true
           prepare: |
-            /usr/sbin/pkg_add python312 py312-pip pango
+            /usr/sbin/pkg_add python312 py312-pip
             python3.12 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
-            python3.12 -m pip install --break-system-packages -c constraints.txt -r requirements.txt pypdf
-            python3.12 -m unittest discover -s tests -v
+            # 该镜像缺 X11 库，pango/cairo 装不上；非阻断平台只做
+            # CLI + EPUB/DOCX 冒烟，完整 PDF 测试由 FreeBSD job 与主测试 job 覆盖
+            python3.12 -m pip install --break-system-packages -c constraints.txt mistune pygments beautifulsoup4 EbookLib python-docx
+            python3.12 mdconv.py -h > /dev/null
+            mkdir -p smoke-src
+            printf '# Summary\n\n* [A](a.md)\n' > smoke-src/SUMMARY.md
+            printf '# 冒烟\n\n正文。\n' > smoke-src/a.md
+            python3.12 mdconv.py smoke-src -o smoke-out --no-pdf --no-formula
+            test -s smoke-out/final.epub
+            test -s smoke-out/final.docx
 
   sample-smoke:
     name: Export FreeBSD-Ask sample
@@ -228,7 +244,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y texlive-xetex texlive-lang-chinese fonts-wqy-microhei
-          python -m pip install --only-binary :all: --upgrade pip
           pip install --only-binary :all: -c constraints.txt -r requirements.txt
 
       - name: Fetch FreeBSD-Ask sample repository
@@ -270,6 +285,7 @@ jobs:
       - name: Verify release tag matches build commit
         env:
           TAG: ${{ inputs.release_tag || github.ref_name }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
           case "$TAG" in
@@ -278,7 +294,7 @@ jobs:
               exit 1
               ;;
           esac
-          if [ -n "${{ inputs.release_tag }}" ] && [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+          if [ -n "$RELEASE_TAG" ] && [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
             echo "手动发布必须从同名 tag 触发：GITHUB_REF=$GITHUB_REF, tag=$TAG"
             exit 1
           fi

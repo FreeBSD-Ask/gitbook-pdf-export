@@ -77,6 +77,24 @@ class VerifySha256Test(unittest.TestCase):
         for value in values:
             self.assertRegex(value, r'^[0-9a-f]{64}$')
 
+    def test_pinned_hashes_match_provided_artifacts(self):
+        """提供本地制品时逐一核对固定值；CI 的校验器运行本身也会强制校验"""
+        checks = (
+            ('VERAPDF_INSTALLER_PATH', verapdf_cli.INSTALLER_SHA256),
+            ('VERAPDF_JAR_PATH', verapdf_cli.CLI_JAR_SHA256),
+            ('EPUBCHECK_ZIP_PATH', epubcheck_cli.EPUBCHECK_ZIP_SHA256),
+            ('EPUBCHECK_JAR_PATH', epubcheck_cli.EPUBCHECK_JAR_SHA256),
+        )
+        provided = [
+            (os.environ[key], expected)
+            for key, expected in checks if os.environ.get(key)
+        ]
+        if not provided:
+            self.skipTest('未提供本地制品路径')
+        for path, expected in provided:
+            self.assertEqual(epubcheck_cli.sha256_file(path), expected,
+                             f'固定摘要与实际制品不一致: {path}')
+
 
 if __name__ == '__main__':
     unittest.main()
