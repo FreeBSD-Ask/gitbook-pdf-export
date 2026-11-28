@@ -440,7 +440,7 @@ class ContentIntegrityTest(unittest.TestCase):
             if m and '[' not in m.group(1):
                 titles.append(m.group(1).strip())
         for path in re.findall(r'\[.*?\]\((.*?)\)', summary):
-            with open(os.path.join(self.docdir, path), encoding='utf-8') as f:
+            with open(os.path.join(self.docdir, path), encoding='utf-8') as f:  # codeql[py/path-injection] docdir 与 SUMMARY 均为测试自建
                 for line in f:
                     m = re.match(r'(#+) (.+?)\s*$', line)
                     if m:
@@ -1003,6 +1003,45 @@ class MathjaxRenderTest(unittest.TestCase):
             shutil.rmtree(docdir, ignore_errors=True)
             shutil.rmtree(build, ignore_errors=True)
             shutil.rmtree(cache, ignore_errors=True)
+
+
+class LocalImagePathTest(unittest.TestCase):
+    """local_image_path 应把文档里的 img src 限定在 images_dir 内"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='mdconv-imgpath-')
+        self.images_dir = os.path.join(self.tmp, 'images')
+        os.makedirs(self.images_dir)
+        make_png(os.path.join(self.images_dir, 'a.png'))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_normal_relpath(self):
+        """常规相对路径应解析为 images_dir 内的绝对路径"""
+        self.assertEqual(
+            mdconv.local_image_path('images/a.png', self.images_dir),
+            os.path.abspath(os.path.join(self.images_dir, 'a.png')))
+
+    def test_strips_traversal_segments(self):
+        """任意 ..、反斜杠分隔与绝对路径都只保留最后一段文件名
+
+        反斜杠在 Linux 上不是 os.path.basename 的分隔符，这里必须同样
+        被剥离，否则 ..\\..\\ 可把 images_dir 外的文件读进导出结果。
+        """
+        for src, expect in (('../a.png', 'a.png'), (r'..\..\a.png', 'a.png'),
+                            ('images/../../a.png', 'a.png'),
+                            ('/etc/passwd', 'passwd')):
+            self.assertEqual(
+                mdconv.local_image_path(src, self.images_dir),
+                os.path.abspath(os.path.join(self.images_dir, expect)),
+                msg=f'src={src!r} 应落在 images_dir 内')
+
+    def test_rejects_dots_and_empty(self):
+        """src 剥离后只剩 '.'、'..' 或为空时应返回 None"""
+        for src in ('', '..', 'images/..', 'images/../'):
+            self.assertIsNone(mdconv.local_image_path(src, self.images_dir),
+                              msg=f'src={src!r} 应被拒绝')
 
 
 if __name__ == '__main__':

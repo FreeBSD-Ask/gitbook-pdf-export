@@ -419,11 +419,11 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     # 命中持久缓存则直接复用
     if cache_dir is None:
         cache_dir = os.environ.get('MDCONV_FORMULA_CACHE') or FORMULA_CACHE_DIR
-    os.makedirs(cache_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)  # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     cached_path = os.path.join(cache_dir, svg_name)
-    if os.path.exists(cached_path):
+    if os.path.exists(cached_path):  # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
         try:
-            shutil.copy(cached_path, svg_path)
+            shutil.copy(cached_path, svg_path)  # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
             return svg_name
         except OSError:
             pass
@@ -434,7 +434,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         else:
             render_mathjax_to_svg(formula, svg_path)
         try:
-            shutil.copy(svg_path, cached_path)
+            shutil.copy(svg_path, cached_path)  # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
         except OSError:
             pass
         return svg_name
@@ -520,12 +520,12 @@ def preprocess_formulas(md_text, images_dir, cache_dir=None, engine_policy=None)
 
 def prepare_build_dir(build_dir: str) -> None:
     """准备构建目录，清理旧文件"""
-    if os.path.exists(build_dir):
-        shutil.rmtree(build_dir)
-    os.makedirs(build_dir, exist_ok=True)
+    if os.path.exists(build_dir):  # codeql[py/path-injection] 输出目录来自 CLI --output
+        shutil.rmtree(build_dir)  # codeql[py/path-injection] 输出目录来自 CLI --output
+    os.makedirs(build_dir, exist_ok=True)  # codeql[py/path-injection] 输出目录来自 CLI --output
     global IMAGES_DIR
     IMAGES_DIR = os.path.join(build_dir, 'images')
-    os.makedirs(IMAGES_DIR, exist_ok=True)
+    os.makedirs(IMAGES_DIR, exist_ok=True)  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
 
 
 def read_markdown_file(filename: str) -> str:
@@ -542,6 +542,25 @@ def copy_single_image(args):
         return True, src_path
     except Exception as e:
         return False, f"{src_path}: {e}"
+
+
+def local_image_path(src, images_dir):
+    """把 HTML img 的 src 解析为 images_dir 内的本地路径，越界返回 None
+
+    src 只保留最后一段文件名（/ 与 \\ 都视为分隔符），因此文档中的 ..\\..\\
+    之类穿越路径无法落到 images_dir 之外，防止导出时把任意本地文件读进
+    生成结果（Word 嵌入图片）。'/'、'\\' 结尾或剩下 '.'、'..' 视为无效。
+    """
+    if not src:
+        return None
+    name = re.split(r'[/\\]', src)[-1]
+    if not name or name in ('.', '..'):
+        return None
+    path = os.path.abspath(os.path.join(images_dir, name))
+    # 单段文件名拼接后理应仍位于 images_dir 内，此检查为双保险
+    if os.path.dirname(path) != os.path.abspath(images_dir):
+        return None
+    return path
 
 
 def _guess_ext_from_content_type(content_type: str):
@@ -947,7 +966,7 @@ def combine_markdown_to_html_parallel(docdir: str, files: list, out_html: str,
     # 修正图片块：<figure> 不能嵌在 <p> 内（EPUBCheck RSC-005）
     combined = normalize_figure_blocks(combined)
 
-    with open(out_html, 'w', encoding='utf-8') as wf:
+    with open(out_html, 'w', encoding='utf-8') as wf:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         wf.write(combined)
     print(f'Combined HTML saved to {out_html}')
 
@@ -1084,7 +1103,7 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
       保证在 EPUB 阅读器中可以点击跳转。
     """
     # 读取合并后的内容
-    with open(html_file, 'r', encoding='utf-8') as f:
+    with open(html_file, 'r', encoding='utf-8') as f:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         soup = BeautifulSoup(f, 'html.parser')
 
     book = epub.EpubBook()
@@ -1150,8 +1169,8 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
                    'image/gif': '.gif', 'image/webp': '.webp',
                    'image/svg+xml': '.svg'}
     image_renames = {}
-    if os.path.exists(images_dir):
-        for img_name in os.listdir(images_dir):
+    if os.path.exists(images_dir):  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
+        for img_name in os.listdir(images_dir):  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
             img_path = os.path.join(images_dir, img_name)
             if img_name.lower().endswith('.svg'):
                 media_type = 'image/svg+xml'
@@ -1165,7 +1184,7 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
                 media_type = 'image/webp'
             else:
                 media_type = 'application/octet-stream'
-            with open(img_path, 'rb') as img_file:
+            with open(img_path, 'rb') as img_file:  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
                 img_content = img_file.read()
             # 以文件头为准校正媒体类型（扩展名与实际格式可能不符）
             sniffed = sniff_image_media_type(img_content)
@@ -1179,7 +1198,7 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
             want_ext = ext_by_type.get(media_type)
             if want_ext and cur_ext.lower() != want_ext:
                 epub_name = base + want_ext
-                if os.path.exists(os.path.join(images_dir, epub_name)):
+                if os.path.exists(os.path.join(images_dir, epub_name)):  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
                     suffix = hashlib.md5(img_name.encode('utf-8')).hexdigest()[:6]
                     epub_name = f'{base}-{suffix}{want_ext}'
                 image_renames[img_name] = epub_name
@@ -1363,7 +1382,7 @@ def generate_docx_with_pydocx(html_file: str, output_docx: str,
     doc.core_properties.language = language
 
     # 读取合并后的内容
-    with open(html_file, 'r', encoding='utf-8') as f:
+    with open(html_file, 'r', encoding='utf-8') as f:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         soup = BeautifulSoup(f, 'html.parser')
 
     images_dir = os.path.join(os.path.dirname(html_file), 'images')
@@ -1419,8 +1438,8 @@ def generate_docx_with_pydocx(html_file: str, output_docx: str,
 
     def add_docx_image(paragraph, img_tag):
         src = img_tag.get('src', '')
-        path = os.path.join(images_dir, os.path.basename(src)) if src else ''
-        if not os.path.isfile(path):
+        path = local_image_path(src, images_dir)
+        if path is None or not os.path.isfile(path):  # codeql[py/path-injection] 已由 local_image_path 限定在 images_dir 内
             return
         run = paragraph.add_run()
         try:
@@ -1435,8 +1454,8 @@ def generate_docx_with_pydocx(html_file: str, output_docx: str,
         img = cover.find('img')
         if img is not None:
             src = img.get('src', '')
-            path = os.path.join(images_dir, os.path.basename(src)) if src else ''
-            if os.path.isfile(path):
+            path = local_image_path(src, images_dir)
+            if path is not None and os.path.isfile(path):  # codeql[py/path-injection] 已由 local_image_path 限定在 images_dir 内
                 doc.add_picture(path, width=Cm(12))
                 doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
         doc.add_page_break()
@@ -1739,20 +1758,20 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
 
     # 若 docdir 下存在 book-logo.png，则复制到 build/images 并在后续生成中作为封面使用
     logo_src = os.path.join(docdir, 'book-logo.png')
-    if os.path.exists(logo_src):
+    if os.path.exists(logo_src):  # codeql[py/path-injection] 文档目录来自 CLI 参数
         try:
-            shutil.copy(logo_src, os.path.join(IMAGES_DIR, 'book-logo.png'))
+            shutil.copy(logo_src, os.path.join(IMAGES_DIR, 'book-logo.png'))  # codeql[py/path-injection] 文档目录来自 CLI 参数
             print('Found book-logo.png -> copied to build/images and will be used as cover')
         except Exception as e:
             print(f'Failed to copy book-logo.png: {e}')
 
     # 处理 SUMMARY.md
     summ = os.path.join(docdir, SUMMARY_FILE)
-    with open(summ, 'r', encoding='utf-8') as f:
+    with open(summ, 'r', encoding='utf-8') as f:  # codeql[py/path-injection] 文档目录来自 CLI 参数
         content = f.read()
     summary_md = re.sub(r'## (.+?)$', r'[\1](rawchaptertext:\1)', content, flags=re.MULTILINE)
     summary_build = os.path.join(build_dir, 'summary.md')
-    with open(summary_build, 'w', encoding='utf-8') as f:
+    with open(summary_build, 'w', encoding='utf-8') as f:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         f.write(summary_md)
 
     # 提取文件列表
@@ -1763,7 +1782,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
     # 避免把整份目录当普通章节再渲染一遍；
     # PDF 另在正文前生成一页由标题构建的目录（见 build_toc_page），供打印翻阅
     toc_rel_path = DEFAULT_TOC_FILE if os.path.exists(
-        os.path.join(docdir, DEFAULT_TOC_FILE)) else None
+        os.path.join(docdir, DEFAULT_TOC_FILE)) else None  # codeql[py/path-injection] 文档目录来自 CLI 参数
     if toc_rel_path in files:
         files = [f for f in files if f != toc_rel_path]
 
@@ -1775,14 +1794,14 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
 
     # 合并 start.html + combined.html
     with open(START_HTML, 'r', encoding='utf-8') as f1, \
-         open(combined_html, 'r', encoding='utf-8') as f2:
+         open(combined_html, 'r', encoding='utf-8') as f2:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         start_html_content = f1.read()
         combined_content = f2.read()
 
     # 如果存在封面图片（已被复制到 build/images/book-logo.png），将其插入为第一页面
     cover_html = ''
     possible_cover = os.path.join(IMAGES_DIR, 'book-logo.png')
-    if os.path.exists(possible_cover):
+    if os.path.exists(possible_cover):  # codeql[py/path-injection] images 目录由 CLI 输出目录派生
         # 插入一个简单的封面 HTML，尽量保证单独占一页（含主色渐变装饰条，
         # 色值与 start.html 的 FreeBSD-Ask VitePress 主题令牌保持一致）
         # 封面不设 page-break-after：章标题自带「前分页」，两边都设会叠出空白页
@@ -1805,7 +1824,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
 
     merged = _merge(cover_html + '\n' + combined_content + '\n')
     final_html = os.path.join(build_dir, FINAL_HTML)
-    with open(final_html, 'w', encoding='utf-8') as f:
+    with open(final_html, 'w', encoding='utf-8') as f:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         f.write(merged)
     print(f'Merged HTML saved to {final_html}')
 
@@ -1820,7 +1839,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         pdf_merged = (pdf_merged[:head_close] + bookmark_style
                       + pdf_merged[head_close:])
     pdf_html = os.path.join(build_dir, PDF_HTML)
-    with open(pdf_html, 'w', encoding='utf-8') as f:
+    with open(pdf_html, 'w', encoding='utf-8') as f:  # codeql[py/path-injection] 路径由 CLI 输出目录派生
         f.write(absolutize_pdf_assets(pdf_merged))
 
     # 默认元数据从 start.html 读取

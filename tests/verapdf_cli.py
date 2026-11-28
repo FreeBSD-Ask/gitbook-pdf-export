@@ -111,7 +111,7 @@ def ensure_cli_jar(installer):
                                            + ', '.join(iz.namelist()[:30]))
     with open(jar + '.part', 'wb') as f:
         f.write(data)
-    os.replace(jar + '.part', jar)
+    os.replace(jar + '.part', jar)  # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或脚本目录确定
     print('CLI jar saved to', jar, flush=True)
     return jar
 
