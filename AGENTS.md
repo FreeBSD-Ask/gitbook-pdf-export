@@ -14,7 +14,7 @@
 
 - **Entry point**: `main()` → `prepare_build_dir()` → `combine_markdown_to_html_parallel()` → WeasyPrint PDF + EbookLib EPUB
 - **Formula pipeline**: `preprocess_formulas()` → `render_latex_to_svg()` → xelatex `-no-pdf` → XDV → dvisvgm → SVG → `<img>` tag; rendered SVGs are cached persistently in `~/.cache/mdconv/formulas` (override via `MDCONV_FORMULA_CACHE`) so repeated builds skip re-rendering
-- **Image pipeline**: `convert_local_paths_worker()` handles local copy tasks and remote image downloads
+- **Image pipeline**: `convert_local_paths_worker()` handles local copy tasks and remote image downloads; local images are contained to `docdir`, remote images are limited to public http(s) hosts, 20 MiB, known image formats, validated redirects and a post-connect peer check. `build_pdf_url_fetcher()` applies the same policy at PDF render time with redirects disabled; `--no-remote-images` disables remote fetches entirely
 - **Navigation**: PDF gets a typeset table of contents page (built from body headings by `build_toc_page`, page numbers via `target-counter`, cover and TOC excluded from page numbering) plus sidebar bookmarks whose depth is controlled by `--bookmark-depth` (Markdown heading level, default 2 → `build_bookmark_css` writes the rules into `pdf.html`); the source TOC files (`mu-lu.md`, `SUMMARY.md`) are excluded from the body and never typeset as a page. EPUB uses its generated `nav`, DOCX inserts a Word TOC field. The TOC page only exists in `pdf.html`; `final.html` (EPUB/DOCX input) has no TOC page
 - **Styling**: `start.html` contains all CSS (including `.formula-display` / `.formula-inline` for rendered formulas, heading `bookmark-level` rules, and the named `@page cover` used to hide the cover page number); `absolutize_pdf_assets()` rewrites its `../fonts/` and `../highlight.css` URLs to `file://` in `pdf.html` so the bundled fonts resolve even when `-o` points outside the repository
 - **Multi-process**: `ProcessPoolExecutor` is used for Markdown→HTML, path conversion, and image copying
@@ -31,6 +31,7 @@
 | `start.html` | HTML template with CSS styles |
 | `requirements.txt` | Python dependencies |
 | `requirements-dev.txt` | Test-only dependencies (`pypdf`, `pillow`) |
+| `constraints.txt` | Exact pins used by CI (`pip -c`) for reproducible builds |
 | `tools/mathjax/render.mjs` | Optional MathJax 4 + Bun renderer (run `bun install` in that directory) |
 | `tests/test_mdconv.py` | Regression tests (`python -m unittest discover -s tests`) |
 | `tests/build_pdfa_sample.py` | Builds the minimal sample PDF validated in CI |
@@ -45,7 +46,11 @@
 Direct dependencies are pinned to the current release with a major-version
 ceiling (`~=`) because `_patch_pdfa4_output()` monkeypatches WeasyPrint
 internals; never let a major bump in silently. Dependabot watches every
-`.txt` file, including `requirements-dev.txt`.
+`.txt` file, including `requirements-dev.txt`. CI additionally installs with
+`-c constraints.txt`, which pins exact versions (including PyInstaller) for
+reproducible release builds; update both files together. `--require-hashes`
+is not enabled yet, so constraints protect against silent version drift, not
+against a replaced artifact at the same version.
 
 - `weasyprint~=70.0` — PDF generation (includes CairoSVG for SVG rendering)
 - `mistune~=3.4` — Markdown to HTML
@@ -87,6 +92,6 @@ Formula rendering is **gracefully degraded**: with no usable backend the formula
 ## CI/CD
 
 - `.github/workflows/build-binaries.yml` — builds PyInstaller binaries on Python 3.15 for Ubuntu, Windows (x64/arm64), and FreeBSD 15.1 (ZFS image, py312 packages); macOS is out of the support matrix. Every job runs the produced binary on its own platform (`-h` plus a real export, asserting `%PDF-2.0`); pushing a `[0-9]*` tag publishes the artifacts plus `SHA-256SUMS` and `BUILD-INFO.txt` to a GitHub Release, and a failing platform blocks the release
-- `.github/workflows/tests.yml` — runs the 53-test suite on Python 3.15 with Bun installed (`oven-sh/setup-bun` + `bun install --frozen-lockfile` in `tools/mathjax`), builds a sample (PDF + PDF/UA + EPUB) and validates it with veraPDF (PDF/A-4 `-f 4`, PDF/UA-1 `-f ua1`) and EPUBCheck
+- `.github/workflows/tests.yml` — runs the 84-test suite on Python 3.15 with Bun 1.4.5 installed (`oven-sh/setup-bun` + `bun install --frozen-lockfile --ignore-scripts` in `tools/mathjax`), builds a sample (PDF + PDF/UA + EPUB) and validates it with veraPDF (PDF/A-4 `-f 4`, PDF/UA-1 `-f ua1`) and EPUBCheck
 - `.github/dependabot.yml` — daily dependency updates for GitHub Actions and pip
 - WeasyPrint is imported lazily in `main()` (it dlopens pango at import time), so CLI/HTML/EPUB/DOCX work on platforms without GTK

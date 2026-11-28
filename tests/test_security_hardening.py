@@ -187,6 +187,12 @@ class PdfUrlFetcherTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             fetcher.fetch('http://127.0.0.1:8000/x.png')
 
+    def test_no_remote_rejects_public_http(self):
+        fetcher = mdconv.build_pdf_url_fetcher(
+            [self.root], allow_remote=False)
+        with self.assertRaises(ValueError):
+            fetcher.fetch('https://8.8.8.8/x.png')
+
 
 class LatexEnvTest(unittest.TestCase):
     """TeX 子进程默认启用 kpathsea paranoid 模式，显式设置可覆盖"""
@@ -220,6 +226,28 @@ class LatexEnvTest(unittest.TestCase):
         os.environ['openin_any'] = 'a'
         env = mdconv._latex_subprocess_env()
         self.assertEqual(self._get(env, 'openin_any'), 'a')
+
+
+class LogSafetyTest(unittest.TestCase):
+    """日志中的 URL 与文本要脱敏/中性化，防 CWE-532 与 CWE-117"""
+
+    def test_redact_url_strips_credentials_and_query(self):
+        self.assertEqual(
+            mdconv._redact_url(
+                'https://user:pass@example.com/a.png?token=secret#frag'),
+            'https://example.com/a.png')
+
+    def test_redact_url_handles_invalid(self):
+        self.assertEqual(mdconv._redact_url(''), '<invalid-url>')
+
+    def test_safe_log_text_removes_control_chars(self):
+        text = mdconv._safe_log_text('line1\nline2\r\x1b[31mred')
+        self.assertNotIn('\n', text)
+        self.assertNotIn('\r', text)
+        self.assertNotIn('\x1b', text)
+
+    def test_safe_log_text_limits_length(self):
+        self.assertEqual(len(mdconv._safe_log_text('x' * 1000, 10)), 10)
 
 
 if __name__ == '__main__':

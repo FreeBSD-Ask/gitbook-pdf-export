@@ -50,7 +50,7 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m pip install --only-binary :all: --upgrade pip
-          pip install --only-binary :all: -r requirements.txt pyinstaller
+          pip install --only-binary :all: -c constraints.txt -r requirements.txt pyinstaller
 
       # WeasyPrint 需要系统 pango/gdk-pixbuf；装齐后各平台都能真实渲染 PDF
       # （native 冒烟用 --no-formula，不需要 LaTeX；sample-smoke job 才装）
@@ -154,9 +154,9 @@ jobs:
             # 第三方端口（weasyprint/pyinstaller/pillow/python-docx）仅有 py312 版本，
             # 而从源码编译 Pillow/PyInstaller 在 CI 内不现实，故依赖取 py312 系列
             pkg install -y py312-pip py312-mistune py312-pygments py312-beautifulsoup4 py312-pyinstaller py312-weasyprint py312-pillow py312-python-docx
-            python3.12 -m pip install --break-system-packages EbookLib pypdf
+            python3.12 -m pip install --break-system-packages --only-binary :all: -c constraints.txt EbookLib pypdf
             set -euo pipefail
-            python3.12 -m unittest discover -s tests -v || true
+            python3.12 -m unittest discover -s tests -v
             python3.12 -m PyInstaller --clean --onefile mdconv.py
             # 在本平台实际运行产物：FreeBSD 有 pango，完整导出三格式
             ./dist/mdconv -h > /dev/null
@@ -190,7 +190,7 @@ jobs:
             python3 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
-            python3 -m pip install --break-system-packages -r requirements.txt pypdf
+            python3 -m pip install --break-system-packages -c constraints.txt -r requirements.txt pypdf
             python3 -m unittest discover -s tests -v
 
   netbsd:
@@ -210,7 +210,7 @@ jobs:
             python3.12 -m pip install --upgrade pip --break-system-packages
           run: |
             set -euo pipefail
-            python3.12 -m pip install --break-system-packages -r requirements.txt pypdf
+            python3.12 -m pip install --break-system-packages -c constraints.txt -r requirements.txt pypdf
             python3.12 -m unittest discover -s tests -v
 
   sample-smoke:
@@ -229,7 +229,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y texlive-xetex texlive-lang-chinese fonts-wqy-microhei
           python -m pip install --only-binary :all: --upgrade pip
-          pip install --only-binary :all: -r requirements.txt
+          pip install --only-binary :all: -c constraints.txt -r requirements.txt
 
       - name: Fetch FreeBSD-Ask sample repository
         run: |
@@ -258,6 +258,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       # 取完整历史与 tag，用 git log 生成 changelog：
       # GitHub 的 --generate-notes 只列 PR，直接提交的变更会被漏掉，
@@ -265,6 +266,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      - name: Verify release tag matches build commit
+        env:
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          case "$TAG" in
+            *[!0-9A-Za-z._-]*)
+              echo "非法 tag 名: $TAG"
+              exit 1
+              ;;
+          esac
+          if [ -n "${{ inputs.release_tag }}" ] && [ "$GITHUB_REF" != "refs/tags/$TAG" ]; then
+            echo "手动发布必须从同名 tag 触发：GITHUB_REF=$GITHUB_REF, tag=$TAG"
+            exit 1
+          fi
+          commit=$(git rev-parse "$TAG^{commit}")
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "tag $TAG 指向 $commit，与本次构建 $GITHUB_SHA 不一致"
+            exit 1
+          fi
 
       - name: Wait for platform builds and artifacts
         env:

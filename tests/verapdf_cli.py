@@ -15,9 +15,9 @@ import http.client
 import io
 import os
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from urllib.parse import urlparse
 import zipfile
@@ -34,6 +34,8 @@ INSTALLER_SHA256 = (
     '04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23')
 CLI_JAR_SHA256 = (
     '63495072bc237db570717e8c016be27eb59bb943a3208e449824abbd214ac82f')
+# 校验缓存前的体积上限；安装包约 33MB、CLI jar 约 16MB
+MAX_VERIFY_BYTES = 128 * 1024 * 1024
 # 安装器为 IzPack 结构，CLI fat jar 位于 resources/packs/pack-veraPDF CLI
 CLI_PACK_SUFFIX = 'pack-veraPDF CLI'
 CLI_MAIN_CLASS = 'org.verapdf.apps.GreenfieldCliWrapper'
@@ -42,18 +44,26 @@ CLI_MAIN_CLASS = 'org.verapdf.apps.GreenfieldCliWrapper'
 def cache_dir():
     """安装包与提取出的 jar 统一缓存复用
 
-    默认放在系统临时目录；CI 通过 VERAPDF_CLI_CACHE 指向工作区内的
-    持久路径，配合 actions/cache 免去每次构建重新下载 33MB 安装包。
+    默认放在用户缓存目录（0700），避免共享临时目录被同机其他用户预置
+    符号链接/FIFO；CI 通过 VERAPDF_CLI_CACHE 指向工作区内的持久路径。
     """
     d = os.environ.get('VERAPDF_CLI_CACHE') or os.path.join(
-        tempfile.gettempdir(), 'verapdf-cli')
-    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    os.makedirs(d, exist_ok=True)
+        os.path.expanduser('~'), '.cache', 'verapdf-cli')
+    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或用户缓存目录确定
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if os.path.islink(d) or not os.path.isdir(d):
+        raise RuntimeError(f'veraPDF 缓存目录不可用: {d}')
     return d
 
 
 def sha256_file(path):
-    """流式计算文件 SHA-256"""
+    """流式计算文件 SHA-256；拒绝非普通文件与超限文件"""
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f'缓存不是普通文件: {path}')
+    if info.st_size > MAX_VERIFY_BYTES:
+        raise RuntimeError(
+            f'缓存文件超过 {MAX_VERIFY_BYTES} 字节上限: {path}')
     digest = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
@@ -76,6 +86,8 @@ def verify_sha256(path, expected, label):
 def _open_write(path, mode='w', encoding='utf-8'):
     """以最小权限写缓存文件（统一经 os.open 封装）"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, 'O_NOFOLLOW', 0)
+    flags |= getattr(os, 'O_CLOEXEC', 0)
     fd = os.open(path, flags, 0o600)
     if 'b' in mode:
         return os.fdopen(fd, mode)

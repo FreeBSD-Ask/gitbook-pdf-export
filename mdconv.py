@@ -297,6 +297,14 @@ def _is_public_ip(address):
         return False
 
 
+def _response_peer(resp):
+    """返回 urllib 响应实际连接的 IP；无法取得时返回 None"""
+    try:
+        return resp.fp.raw._sock.getpeername()[0]
+    except (AttributeError, OSError, IndexError):
+        return None
+
+
 def validate_remote_image_url(url):
     """校验远程图片 URL：仅允许 http/https 且解析结果全部为公网地址
 
@@ -322,6 +330,26 @@ def validate_remote_image_url(url):
     return url
 
 
+def _redact_url(url):
+    """日志中只保留协议、主机与路径，去掉 userinfo、查询串和片段"""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return '<invalid-url>'
+    host = parsed.hostname or ''
+    if not host:
+        return '<invalid-url>'
+    if parsed.port:
+        host = f'{host}:{parsed.port}'
+    return f'{parsed.scheme}://{host}{parsed.path}'
+
+
+def _safe_log_text(text, limit=300):
+    """去掉换行与控制字符，限制长度，避免日志注入"""
+    cleaned = ''.join(ch if ch.isprintable() else ' ' for ch in str(text))
+    return cleaned[:limit]
+
+
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     """重定向目标同样要走远程图片策略（urllib 默认还允许 ftp）"""
 
@@ -334,13 +362,16 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             req, fp, code, msg, headers, newurl)
 
 
-def build_pdf_url_fetcher(allowed_file_roots):
+def build_pdf_url_fetcher(allowed_file_roots, allow_remote=True):
     """构造 PDF 渲染期的资源抓取器，拦住绕过下载阶段的远程/本地读取
 
     正文里的远程图片已由 convert_local_paths_worker 下载到 build/images，
     但原始 HTML/CSS 中的 url(http://...) 以及下载失败后留下的远程地址仍会
     被 WeasyPrint 抓取。这里按同一策略再校验一次：http(s) 仅公网，file:
     仅限仓库资源与构建目录，其余协议一律拒绝。
+
+    allow_remote=False 对应 --no-remote-images：PDF 渲染同样不再发起任何
+    远程请求。重定向一律关闭，避免 WeasyPrint 内部跟随 302 绕过本校验。
     """
     from weasyprint.urls import URLFetcher
 
@@ -352,20 +383,25 @@ def build_pdf_url_fetcher(allowed_file_roots):
             parsed = urlparse(url)
             scheme = parsed.scheme.lower()
             if scheme in ('http', 'https'):
+                if not allow_remote:
+                    raise ValueError('PDF 渲染已禁用远程资源')
                 if validate_remote_image_url(url) is None:
-                    raise ValueError(f'PDF 渲染拒绝访问非公网资源: {url}')
+                    raise ValueError(
+                        f'PDF 渲染拒绝访问非公网资源: {_redact_url(url)}')
             elif scheme == 'file':
                 if parsed.netloc not in ('', 'localhost'):
-                    raise ValueError(f'PDF 渲染拒绝远程文件地址: {url}')
+                    raise ValueError(
+                        f'PDF 渲染拒绝远程文件地址: {_redact_url(url)}')
                 path = os.path.realpath(
                     urllib.request.url2pathname(parsed.path))
                 if not any(_is_within(root, path) for root in allowed):
-                    raise ValueError(f'PDF 渲染拒绝允许范围之外的文件: {url}')
+                    raise ValueError(
+                        f'PDF 渲染拒绝允许范围之外的文件: {_redact_url(url)}')
             elif scheme != 'data':
-                raise ValueError(f'PDF 渲染拒绝协议 {scheme}: {url}')
+                raise ValueError(f'PDF 渲染拒绝协议 {scheme}: {_redact_url(url)}')
             return super().fetch(url, headers)
 
-    return PdfURLFetcher(timeout=REMOTE_IMAGE_TIMEOUT)
+    return PdfURLFetcher(timeout=REMOTE_IMAGE_TIMEOUT, allow_redirects=False)
 
 
 def _open_write(path, mode='w', encoding='utf-8'):
@@ -603,7 +639,8 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
             pass
         return svg_name
     except Exception as e:
-        print(f"  公式渲染失败: {formula[:50]}... : {e}")
+        print(f"  公式渲染失败: {_safe_log_text(formula, 50)}... : "
+              f"{_safe_log_text(e)}")
         return None
 
 
@@ -735,7 +772,7 @@ def copy_single_image(args):
         shutil.copy(src_path, dst_path)
         return True, src_path
     except Exception as e:
-        return False, f"{src_path}: {e}"
+        return False, f"{_safe_log_text(src_path)}: {_safe_log_text(e)}"
 
 
 def local_image_path(src, images_dir):
@@ -807,10 +844,17 @@ def convert_local_paths_worker(args):
             # 重定向由 _SafeRedirectHandler 再次校验
             url = validate_remote_image_url(url)
             if url is None:
-                return None, f'已拒绝非公网图片地址: {original_url}'
+                return None, f'已拒绝非公网图片地址: {_redact_url(original_url)}'
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
             opener = urllib.request.build_opener(_SafeRedirectHandler())
             with opener.open(req, timeout=REMOTE_IMAGE_TIMEOUT) as resp:
+                # 连接后再核一次实际对端地址，缩小 DNS rebinding 的校验/连接窗口；
+                # 配置了代理时对端是代理，跳过该检查（由代理侧负责边界）
+                if (os.environ.get('MDCONV_ALLOW_PRIVATE_REMOTE') != '1'
+                        and not urllib.request.getproxies()):
+                    peer = _response_peer(resp)
+                    if peer is None or not _is_public_ip(peer):
+                        raise ValueError('无法确认远程图片连接为公网地址')
                 chunks = []
                 total = 0
                 while True:
@@ -840,7 +884,7 @@ def convert_local_paths_worker(args):
                     out_f.write(data)
             return dst_path, None
         except Exception as e:
-            return None, f"Download failed {url}: {e}"
+            return None, f"Download failed {_redact_url(url)}: {_safe_log_text(e)}"
 
     def process_src_match(match):
         original = match.group(0)  # e.g. src="..."/href="..."
@@ -904,7 +948,8 @@ def convert_local_paths_worker(args):
                 # 上的文件复制进 build/images 并嵌入导出结果
                 abs_path = resolve_within(docdir, decoded)
                 if abs_path is None:
-                    print(f'  已拒绝文档目录之外的图片: {decoded[:200]}')
+                    print(f'  已拒绝文档目录之外的图片: '
+                          f'{_safe_log_text(decoded, 200)}')
                     return f'src="{REMOTE_IMAGE_PLACEHOLDER}"'
                 name, ext = os.path.splitext(os.path.basename(abs_path))
                 if not re.match(r'^[A-Za-z0-9]+$', name):
@@ -1696,7 +1741,8 @@ def generate_docx_with_pydocx(html_file: str, output_docx: str,
             # 图片宽度限制在正文宽度内（A4 去页边距约 16.4cm）
             run.add_picture(path, width=Cm(12))
         except Exception as e:
-            print(f'  Word 导出跳过图片 {src}: {e}')
+            print(f'  Word 导出跳过图片 {_safe_log_text(src)}: '
+                  f'{_safe_log_text(e)}')
 
     # 封面页
     cover = soup.find('div', class_='cover-page')
@@ -2021,7 +2067,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
             shutil.copy(logo_src, os.path.join(IMAGES_DIR, 'book-logo.png'))
             print('Found book-logo.png -> copied to build/images and will be used as cover')
         except Exception as e:
-            print(f'Failed to copy book-logo.png: {e}')
+            print(f'Failed to copy book-logo.png: {_safe_log_text(e)}')
 
     # 处理 SUMMARY.md（同样限制在文档目录内，防符号链接指向目录外）
     summ = resolve_within(docdir, SUMMARY_FILE)
@@ -2138,7 +2184,8 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         # 变体本身会设 2.0，但显式传值优先于变体默认值，两者须保持一致
         print('Generating PDF/A-4 (this may take a while)...')
         HTML(pdf_html,
-             url_fetcher=build_pdf_url_fetcher(pdf_asset_roots)).write_pdf(
+             url_fetcher=build_pdf_url_fetcher(
+                 pdf_asset_roots, allow_remote=remote_images)).write_pdf(
             os.path.join(build_dir, FINAL_PDF),
             font_config=font_conf,
             pdf_version='2.0',
@@ -2154,7 +2201,8 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         if make_pdf_ua:
             print('Generating PDF/UA-1 (tagged, this may take a while)...')
             HTML(pdf_html,
-                 url_fetcher=build_pdf_url_fetcher(pdf_asset_roots)).write_pdf(
+                 url_fetcher=build_pdf_url_fetcher(
+                     pdf_asset_roots, allow_remote=remote_images)).write_pdf(
                 os.path.join(build_dir, FINAL_PDF_UA),
                 font_config=font_conf,
                 pdf_version='1.7',

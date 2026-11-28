@@ -1,0 +1,12 @@
+# CI 发布/测试使用的精确版本约束
+# requirements.txt 保留 ~= 兼容范围供本地使用；CI 通过 -c 本文件固定到
+# 已验证的版本，避免构建时静默拉取新的补丁版本或未固定的 PyInstaller。
+weasyprint==70.0
+mistune==3.4.0
+Pygments==2.21.0
+EbookLib==0.21
+beautifulsoup4==4.15.0
+python-docx==1.2.0
+pypdf==7.1.1
+pillow==13.0.0
+pyinstaller==6.22.3

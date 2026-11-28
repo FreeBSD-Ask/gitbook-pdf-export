@@ -48,6 +48,25 @@ class VerifySha256Test(unittest.TestCase):
                 module.verify_sha256(path, '0' * 64, 'artifact')
             self.assertFalse(os.path.exists(path), '不匹配的缓存应被删除')
 
+    def test_sha256_rejects_oversized_file(self):
+        for module in (epubcheck_cli, verapdf_cli):
+            path = self._make_file()
+            fd = os.open(path, os.O_RDWR)
+            try:
+                os.ftruncate(fd, module.MAX_VERIFY_BYTES + 1)
+            finally:
+                os.close(fd)
+            with self.assertRaises(RuntimeError):
+                module.sha256_file(path)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
+    def test_sha256_rejects_fifo(self):
+        path = os.path.join(self.tmpdir, 'pipe')
+        os.mkfifo(path)
+        for module in (epubcheck_cli, verapdf_cli):
+            with self.assertRaises(RuntimeError):
+                module.sha256_file(path)
+
     def test_pinned_hashes_are_sha256(self):
         values = (
             verapdf_cli.INSTALLER_SHA256,

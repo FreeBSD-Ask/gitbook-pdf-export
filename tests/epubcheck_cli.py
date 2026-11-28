@@ -13,9 +13,9 @@ import hashlib
 import http.client
 import os
 import shutil
+import stat
 import subprocess
 import sys
-import tempfile
 import time
 from urllib.parse import urlparse
 import zipfile
@@ -31,17 +31,32 @@ EPUBCHECK_ZIP_SHA256 = (
     '0532f6291faa2bb729dd253f958868a2a57dbd2c32f881a97c7c980c5940309e')
 EPUBCHECK_JAR_SHA256 = (
     '11221853fa244592845210df9b6ce401f516aeae3775a3c086e29fbe41832837')
+# 校验缓存前的体积上限；发行包约 32MB、jar 约 1.2MB
+MAX_VERIFY_BYTES = 128 * 1024 * 1024
 
 
 def cache_dir():
-    """发行包与解压结果统一缓存在系统临时目录的 epubcheck/ 下"""
-    d = os.path.join(tempfile.gettempdir(), 'epubcheck')
-    os.makedirs(d, exist_ok=True)
+    """发行包与解压结果缓存到用户缓存目录（0700）
+
+    避免共享临时目录被同机其他用户预置符号链接/FIFO；CI 可用
+    EPUBCHECK_CACHE 指向自己的工作区缓存。
+    """
+    d = os.environ.get('EPUBCHECK_CACHE') or os.path.join(
+        os.path.expanduser('~'), '.cache', 'epubcheck')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if os.path.islink(d) or not os.path.isdir(d):
+        raise RuntimeError(f'EPUBCheck 缓存目录不可用: {d}')
     return d
 
 
 def sha256_file(path):
-    """流式计算文件 SHA-256"""
+    """流式计算文件 SHA-256；拒绝非普通文件与超限文件"""
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise RuntimeError(f'缓存不是普通文件: {path}')
+    if info.st_size > MAX_VERIFY_BYTES:
+        raise RuntimeError(
+            f'缓存文件超过 {MAX_VERIFY_BYTES} 字节上限: {path}')
     digest = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1024 * 1024), b''):
@@ -64,6 +79,8 @@ def verify_sha256(path, expected, label):
 def _open_write(path, mode='w', encoding='utf-8'):
     """以最小权限写缓存文件（统一经 os.open 封装）"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, 'O_NOFOLLOW', 0)
+    flags |= getattr(os, 'O_CLOEXEC', 0)
     fd = os.open(path, flags, 0o600)
     if 'b' in mode:
         return os.fdopen(fd, mode)

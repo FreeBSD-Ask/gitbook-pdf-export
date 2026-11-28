@@ -157,24 +157,24 @@
 
 ## 6. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests -v` → **77 tests OK**（安装 `tools/mathjax/node_modules` 后 MathJax 三项也实际执行）
+- 单元测试：`python -m unittest discover -s tests -v` → **84 tests OK**（1 项 FIFO 测试在 Windows 跳过；MathJax 三项实际执行）
 - CLI：`python mdconv.py -h` → 正常
 - PDF/A-4：`tests/verapdf_cli.py final.pdf -f 4` → **PASS**
 - PDF/UA-1：`tests/verapdf_cli.py final-ua.pdf -f ua1` → **PASS**
 - EPUB：`epubcheck 5.2.1` → **0 fatals / 0 errors / 0 warnings**
-- semgrep：修复后 0 findings（20 个受支持文件，326 条规则）
+- semgrep：修复后 0 findings（27 个受支持文件，332 条规则）
 - Sonar secrets：0 findings
 - 哈希固定：EPUBCheck zip/jar、veraPDF installer/jar 四个固定值与实际下载文件全部一致
 
 ## 7. 残余风险与未解决项
 
-1. **DNS rebinding**：远程图片校验在解析阶段完成，随后 urllib 再次解析；攻击者控制的域名理论上可在两次解析间切换地址。公网地址校验、重定向复检与 PDF fetcher 已覆盖常见路径，但不能完全消除 TOCTOU。需要更强保证时应在沙箱/网络命名空间中构建不可信文档。
+1. **DNS rebinding**：远程图片下载在连接后额外核对了实际对端地址（配置代理时跳过），缩小了校验/连接窗口；PDF 渲染期 fetcher 关闭了重定向，但仍是先解析校验再连接，理论上存在同一 TOCTOU。需要更强保证时应在沙箱/网络命名空间中构建不可信文档。
 2. **TeX 仍是宏语言**：`openin_any=p` 依赖 kpathsea（TeX Live 生效；MiKTeX 可能忽略环境变量）。对不可信文档仍建议 `--no-formula` 或容器隔离。
 3. **原始 HTML 透传**：`escape=False` 是 GitBook 兼容性的设计选择；PDF fetcher 限制了远程与本地 `file:` 读取范围，但未做标签级白名单。
 4. **输出目录保护的范围**：只拒绝根、主目录、当前目录、文档目录及其祖先；`-o` 指向另一个无关的非空目录仍会清空，这是 CLI 的显式行为，使用前需确认。
 5. **`start.html` 从当前工作目录读取**：在不可信目录运行预编译二进制时，会使用该目录下的模板。README 已要求把模板放在可执行文件旁，但代码未强制。
 6. **Sonar 深度分析缺口**：Vortex 与 SCA 在当前 SonarCloud 组织不可用；32 条既有 issue 是旧快照，不能替代对当前分支的实时扫描。需要在符合条件的套餐下重跑 `sonar analyze agentic --depth DEEP`。
-7. **依赖哈希锁定**：`requirements.txt` 使用 `~=` 而非 `pip-compile --generate-hashes`；PyInstaller 在 workflow 中未固定版本；`bun.lock` 的包来自 `registry.npmmirror.com`（lockfile 带 sha512）。这些属于既有供应链债务，已在改进建议书中列为 P1。
+7. **依赖哈希锁定**：CI 已通过 `constraints.txt` 固定直接依赖与 PyInstaller 的精确版本，并对支持 wheel 的 runner 使用 `--only-binary :all:`；但尚未引入 `--require-hashes`，无法防御同一精确版本被上游替换。`bun.lock` 的包来自 `registry.npmmirror.com`（lockfile 带 sha512）。这些属于既有供应链债务，已在改进建议书中列为 P1。
 8. **EPUB `<picture>` 占位边界**：远程图片被替换为占位图后，`<source>` 元素仍可能保留在 `<picture>` 内；当前样本未触发 EPUBCheck 报错，复杂 `<picture>` 文档需要在 CI 中继续用 EPUBCheck 把关。
 
 ## 8. 复现命令
@@ -201,6 +201,29 @@ python tests/verapdf_cli.py <build>/final-ua.pdf -f ua1
 python tests/epubcheck_cli.py <build>/final.epub
 ```
 
-## 9. 声明
+## 9. ZCode 适配版 Claude Security 补充扫描
+
+- 工具：`claude-security-zcode`（ZCode 原生移植，**不是 Anthropic 官方管道**）
+- 力度：`high`；`max_concurrency=2`；组件 5；源文件 13；候选 13；进入面板 0
+- 结果：`verified` 0 条；`unconfirmed` 13 条。没有候选达到 high/critical 的三票门槛，全部为仅静态判断，不能表述为官方 verified。
+- 产物：`CLAUDE-SECURITY-20261128-144625/CLAUDE-SECURITY-RESULTS.md` 与 `.jsonl`（目录自带 `.gitignore`）
+
+| ID | 位置 | 严重度 | 处置 |
+|---|---|---|---|
+| ADAPTED-01 | `build-binaries.yml:255` | medium | release job 增加 `actions: read`，并在发布前校验 `release_tag` 必须由同名 tag 触发 |
+| ADAPTED-02 | `build-binaries.yml:53` | medium | 新增 `constraints.txt` 精确固定直接依赖与 PyInstaller；`--only-binary :all:` |
+| ADAPTED-03 | `build-binaries.yml:157` | medium | FreeBSD 的 EbookLib/pypdf 加精确约束与 `--only-binary :all:` |
+| ADAPTED-04 | `build-binaries.yml:336` | medium | 发布前校验 tag 指向 `GITHUB_SHA`，不允许从任意分支覆盖既有 tag |
+| ADAPTED-05 | `mdconv.py:366` | medium | PDF fetcher 设 `allow_redirects=False`，302 不再绕过校验 |
+| ADAPTED-06 | `mdconv.py:813` | medium | 下载连接后核对实际对端 IP；配置代理时跳过；PDF 渲染期 TOCTOU 仍作为残余风险 |
+| ADAPTED-07 | `epubcheck_cli.py:67` | low | 缓存改到用户目录 0700；`sha256_file` 拒绝非普通文件与 >128MiB；`O_NOFOLLOW` |
+| ADAPTED-08 | `verapdf_cli.py:79` | low | 同上；新增 `EPUBCHECK_CACHE` 以便 CI 定向缓存 |
+| ADAPTED-09 | `tests.yml:47` | low | `bun-version` 固定为 `1.4.5` |
+| ADAPTED-10 | `mdconv.py:886` | low | URL 日志改用 `_redact_url`，文本经 `_safe_log_text` 去除换行/控制字符 |
+| ADAPTED-11 | `mdconv.py:2141` | low | `--no-remote-images` 现在也传给 PDF fetcher，远程请求完全禁用 |
+| ADAPTED-12 | `mdconv.py:886` | low | 失败/拒绝消息只打印脱敏后的 URL（去掉 userinfo、查询串、片段） |
+| ADAPTED-13 | `build-binaries.yml:159` | low | 移除 FreeBSD 单测的 `|| true`，测试失败会阻断发布 |
+
+## 10. 声明
 
 Mimosa 的 `runStatus=inconclusive` 与 `completeness=partial` 仍成立：调用图不完整，且引擎只索引 Python。semgrep 的结果受规则集与语言支持范围限制。Sonar 的 Vortex/SCA 未能在当前连接运行。因此本报告只能说明“已检查的范围内未发现更多可利用问题，且已修复确认的问题”，不能说明项目不存在其他漏洞；对不可信文档的构建仍应在沙箱中执行。
