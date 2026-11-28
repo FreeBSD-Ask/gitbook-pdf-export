@@ -1,0 +1,18 @@
+# Normalize all text files to LF in the repository and on checkout.
+* text=auto eol=lf
+
+# Binary assets — never normalize.
+*.ttf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.zip binary
+
+# Windows-only scripts keep CRLF if any are ever added.
+*.bat text eol=crlf
+*.cmd text eol=crlf
