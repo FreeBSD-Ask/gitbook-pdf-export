@@ -74,6 +74,7 @@ try {
     (_, value) => `vertical-align: ${(parseFloat(value) * EX_TO_PT).toFixed(3)}pt`,
   );
 
+  // codeql[js/path-injection] 输出路径来自命令行参数，本地工具设计行为
   await writeFile(outPath, svg);
 } catch (err) {
   console.error(String(err && err.stack ? err.stack : err));

@@ -76,6 +76,7 @@ def validate(epub_path, severity='error'):
     if severity == 'warning':
         cmd.append('--failonwarnings')
     cmd.append(os.path.abspath(epub_path))
+    # codeql[py/command-line-injection] 列表参数直调本地 java，无 shell 参与
     proc = subprocess.run(cmd, capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=1200)
     report = (proc.stdout or '') + (proc.stderr or '')

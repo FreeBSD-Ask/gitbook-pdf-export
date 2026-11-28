@@ -1,0 +1,39 @@
+name: CodeQL
+
+# 用 advanced setup 而非 Default setup：Default setup 不识别代码中的
+# codeql[rule-id] 抑制注释（对本地 CLI 工具的设计行为会持续误报），
+# advanced setup 会合并抑制注释，且规则集与扫描路径可用配置文件调整
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    # 每周一例行重扫，规则集随 CodeQL 版本升级时能及时发现新告警
+    - cron: '23 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4

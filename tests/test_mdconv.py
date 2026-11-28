@@ -436,13 +436,15 @@ class ContentIntegrityTest(unittest.TestCase):
             summary = f.read()
         titles = []
         for line in summary.splitlines():
-            m = re.match(r'## (.+?)\s*$', line)
+            m = re.match(r'## (.+)$', line)
             if m and '[' not in m.group(1):
                 titles.append(m.group(1).strip())
-        for path in re.findall(r'\[.*?\]\((.*?)\)', summary):
-            with open(os.path.join(self.docdir, path), encoding='utf-8') as f:  # codeql[py/path-injection] docdir 与 SUMMARY 均为测试自建
+        # [^\]] / [^)] 消除 .*? 的歧义切分（polynomial-redos），行为等价
+        for path in re.findall(r'\[[^\]]*\]\(([^)]*)\)', summary):
+            # codeql[py/path-injection] docdir 与 SUMMARY 均为测试自建
+            with open(os.path.join(self.docdir, path), encoding='utf-8') as f:
                 for line in f:
-                    m = re.match(r'(#+) (.+?)\s*$', line)
+                    m = re.match(r'(#+) (.+)$', line)
                     if m:
                         titles.append(m.group(2).strip())
         return titles

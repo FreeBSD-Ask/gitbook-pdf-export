@@ -41,9 +41,9 @@ jobs:
             artifact_name: mdconv-windows-arm64
             binary_name: mdconv.exe
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.15'
 
@@ -123,7 +123,7 @@ jobs:
           fi
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.artifact_name }}
           path: release/*
@@ -132,10 +132,10 @@ jobs:
     name: Build on FreeBSD 15.1 (ZFS)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build inside FreeBSD VM
-        uses: vmactions/freebsd-vm@v1.6.0
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           # 带 -zfs 后缀的 release 使用上游 ZFS 根分区镜像（见 action 的 release 表）
           release: '15.1-zfs'
@@ -162,7 +162,7 @@ jobs:
             tar czf mdconv-freebsd.tar.gz -C dist mdconv
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: mdconv-freebsd
           path: mdconv-freebsd.tar.gz
@@ -173,10 +173,10 @@ jobs:
     # 无预编译的 lxml/Pillow，pip 需现场编译；镜像缺开发头文件时失败不阻塞发布
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Smoke test inside OpenBSD VM
-        uses: vmactions/openbsd-vm@v1
+        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1
         with:
           usesh: true
           prepare: |
@@ -193,10 +193,10 @@ jobs:
     # VM 镜像未带 X11 库，pango 依赖的 cairo 装不上；该平台仅作参考，不阻塞发布
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Smoke test inside NetBSD VM
-        uses: vmactions/netbsd-vm@v1
+        uses: vmactions/netbsd-vm@5957cf330aef2e6ddc63c604364c99ce2e02b91d # v1
         with:
           usesh: true
           prepare: |
@@ -212,9 +212,9 @@ jobs:
     runs-on: ubuntu-26.04
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.15'
 
@@ -234,7 +234,7 @@ jobs:
           python mdconv.py sample -o build-sample
 
       - name: Upload exported books
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: freebsd-ask-export
           path: |
@@ -256,7 +256,7 @@ jobs:
       # 取完整历史与 tag，用 git log 生成 changelog：
       # GitHub 的 --generate-notes 只列 PR，直接提交的变更会被漏掉，
       # 导致 Release 页面只剩一行 Full Changelog 链接
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -289,7 +289,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true

@@ -40,6 +40,7 @@ def cache_dir():
     """
     d = os.environ.get('VERAPDF_CLI_CACHE') or os.path.join(
         tempfile.gettempdir(), 'verapdf-cli')
+    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -52,9 +53,11 @@ def download_installer(dest):
     for attempt in range(3):
         try:
             req = urllib.request.Request(INSTALLER_URL)
-            with urllib.request.urlopen(req, timeout=1800) as resp, \
-                    open(tmp, 'wb') as f:
-                shutil.copyfileobj(resp, f)
+            with urllib.request.urlopen(req, timeout=1800) as resp:
+                # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
+                with open(tmp, 'wb') as f:
+                    shutil.copyfileobj(resp, f)
+            # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
             os.replace(tmp, dest)
             print('Installer saved to', dest, flush=True)
             return
@@ -68,6 +71,7 @@ def download_installer(dest):
 
 def ensure_installer():
     path = os.path.join(cache_dir(), 'verapdf-installer-' + VERAPDF_VERSION + '.zip')
+    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     if not (os.path.exists(path) and os.path.getsize(path) > 1024 * 1024):
         download_installer(path)
     return path
@@ -81,6 +85,7 @@ def ensure_cli_jar(installer):
     verapdf-izpack-installer-*.jar），真正的 pack 在内层 jar 中。
     """
     jar = os.path.join(cache_dir(), 'verapdf-cli-' + VERAPDF_VERSION + '.jar')
+    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     if os.path.exists(jar) and os.path.getsize(jar) > 1024 * 1024:
         return jar
     print('Extracting CLI jar from', installer, flush=True)
@@ -109,9 +114,10 @@ def ensure_cli_jar(installer):
                     else:
                         raise RuntimeError('安装器内未找到 CLI 包，含有的条目: '
                                            + ', '.join(iz.namelist()[:30]))
+    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     with open(jar + '.part', 'wb') as f:
         f.write(data)
-    os.replace(jar + '.part', jar)  # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或脚本目录确定
+    os.replace(jar + '.part', jar)
     print('CLI jar saved to', jar, flush=True)
     return jar
 
@@ -123,6 +129,7 @@ def validate(pdf_path, flavour, jar):
     """
     cmd = ['java', '-cp', jar, CLI_MAIN_CLASS,
            '-f', flavour, '--format', 'text', os.path.abspath(pdf_path)]
+    # codeql[py/command-line-injection] 列表参数直调本地 java，无 shell 参与
     proc = subprocess.run(cmd, capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=900)
     report = (proc.stdout or '') + (proc.stderr or '')
