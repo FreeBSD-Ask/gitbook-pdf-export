@@ -4,3 +4,6 @@
 /.cache
 __pycache__/
 tools/mathjax/node_modules/
+
+# Mimosa 扫描与钩子状态（仅本地，不入库）
+*.mimosa*
