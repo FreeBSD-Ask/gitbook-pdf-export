@@ -49,8 +49,8 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pyinstaller
+          python -m pip install --only-binary :all: --upgrade pip
+          pip install --only-binary :all: -r requirements.txt pyinstaller
 
       # WeasyPrint 需要系统 pango/gdk-pixbuf；装齐后各平台都能真实渲染 PDF
       # （native 冒烟用 --no-formula，不需要 LaTeX；sample-smoke job 才装）
@@ -66,6 +66,12 @@ jobs:
         run: |
           $exe = Join-Path $env:RUNNER_TEMP 'gtk3-runtime.exe'
           Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/tschoonj/GTK-for-Windows-Runtime-Environment-Installer/releases/download/2022-01-04/gtk3-runtime-3.24.31-2022-01-04-ts-win64.exe' -OutFile $exe
+          # 固定版本的 SHA-256：上游资产被替换或下载被劫持时立即失败
+          $expected = 'd05e1488ca0e6ffaabb579bbeb82113c099152ca4260ebc63084b0dd174d4558'
+          $actual = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) {
+            throw "GTK runtime SHA-256 不匹配: $actual"
+          }
           Start-Process -Wait -FilePath $exe -ArgumentList '/S'
           $gtkBin = 'C:\Program Files\GTK3-Runtime Win64\bin'
           if (-not (Test-Path $gtkBin)) { throw 'GTK runtime 安装失败' }
@@ -222,8 +228,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y texlive-xetex texlive-lang-chinese fonts-wqy-microhei
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          python -m pip install --only-binary :all: --upgrade pip
+          pip install --only-binary :all: -r requirements.txt
 
       - name: Fetch FreeBSD-Ask sample repository
         run: |

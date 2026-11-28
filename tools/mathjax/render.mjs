@@ -67,11 +67,11 @@ try {
   const EX_TO_PT = 6;
   svg = svg.replace(
     /\b(width|height)="(-?[\d.]+)ex"/g,
-    (_, attr, value) => `${attr}="${(parseFloat(value) * EX_TO_PT).toFixed(3)}pt"`,
+    (_, attr, value) => `${attr}="${(Number.parseFloat(value) * EX_TO_PT).toFixed(3)}pt"`,
   );
   svg = svg.replace(
     /vertical-align:\s*(-?[\d.]+)ex/g,
-    (_, value) => `vertical-align: ${(parseFloat(value) * EX_TO_PT).toFixed(3)}pt`,
+    (_, value) => `vertical-align: ${(Number.parseFloat(value) * EX_TO_PT).toFixed(3)}pt`,
   );
 
   // codeql[js/path-injection] 输出路径来自命令行参数，本地工具设计行为

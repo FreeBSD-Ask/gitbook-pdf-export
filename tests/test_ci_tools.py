@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""CI 校验器下载产物的 SHA-256 固定逻辑
+
+两个脚本仍从上游地址下载，但安装包与解包后的 CLI jar 都对照常量校验；
+版本升级时必须同步更新常量，否则 CI 会失败而不是执行新内容。
+"""
+
+import hashlib
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import epubcheck_cli
+import verapdf_cli
+
+
+class VerifySha256Test(unittest.TestCase):
+    """verify_sha256 接受匹配值，拒绝并删除不匹配的缓存"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='mdconv-hash-')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_file(self, data=b'mdconv-audit'):
+        with tempfile.NamedTemporaryFile(
+                mode='wb', dir=self.tmpdir, delete=False) as f:
+            f.write(data)
+            return f.name
+
+    def test_matching_hash_accepted(self):
+        digest = hashlib.sha256(b'mdconv-audit').hexdigest()
+        for module in (epubcheck_cli, verapdf_cli):
+            path = self._make_file()
+            module.verify_sha256(path, digest, 'artifact')
+            self.assertTrue(os.path.exists(path))
+
+    def test_mismatch_raises_and_removes(self):
+        for module in (epubcheck_cli, verapdf_cli):
+            path = self._make_file()
+            with self.assertRaises(RuntimeError):
+                module.verify_sha256(path, '0' * 64, 'artifact')
+            self.assertFalse(os.path.exists(path), '不匹配的缓存应被删除')
+
+    def test_pinned_hashes_are_sha256(self):
+        values = (
+            verapdf_cli.INSTALLER_SHA256,
+            verapdf_cli.CLI_JAR_SHA256,
+            epubcheck_cli.EPUBCHECK_ZIP_SHA256,
+            epubcheck_cli.EPUBCHECK_JAR_SHA256,
+        )
+        for value in values:
+            self.assertRegex(value, r'^[0-9a-f]{64}$')
+
+
+if __name__ == '__main__':
+    unittest.main()

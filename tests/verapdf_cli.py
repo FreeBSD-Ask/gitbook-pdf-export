@@ -10,6 +10,8 @@
 """
 
 import argparse
+import hashlib
+import http.client
 import io
 import os
 import shutil
@@ -17,16 +19,21 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.request
+from urllib.parse import urlparse
 import zipfile
 
 # 固定版本号：/rel 指向最新版会随上游发版漂移，导致校验结果不可复现
 VERAPDF_VERSION = '1.30.4'
-# 下载目录按 major.minor 划分（1.30.4 的安装包位于 releases/1.30/ 下）
-_RELEASE_DIR = '.'.join(VERAPDF_VERSION.split('.')[:2])
-INSTALLER_URL = ('https://software.verapdf.org/releases/{0}/'
-                 'verapdf-greenfield-{1}-installer.zip').format(
-                     _RELEASE_DIR, VERAPDF_VERSION)
+# 完整 URL 直接写成字面量：静态扫描可确认协议与主机，不经过运行时拼接
+INSTALLER_URL = ('https://software.verapdf.org/releases/1.30/'
+                 'verapdf-greenfield-1.30.4-installer.zip')
+# 安装包与提取出的 CLI jar 的 SHA-256：2026-11-28 从上述固定版本完整下载后
+# 计算。升级 VERAPDF_VERSION 时必须同时更新两个值；校验失败即删除缓存并
+# 中止，避免执行被替换/劫持的 jar。
+INSTALLER_SHA256 = (
+    '04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23')
+CLI_JAR_SHA256 = (
+    '63495072bc237db570717e8c016be27eb59bb943a3208e449824abbd214ac82f')
 # 安装器为 IzPack 结构，CLI fat jar 位于 resources/packs/pack-veraPDF CLI
 CLI_PACK_SUFFIX = 'pack-veraPDF CLI'
 CLI_MAIN_CLASS = 'org.verapdf.apps.GreenfieldCliWrapper'
@@ -45,6 +52,72 @@ def cache_dir():
     return d
 
 
+def sha256_file(path):
+    """流式计算文件 SHA-256"""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_sha256(path, expected, label):
+    """校验固定版本的 SHA-256；不匹配时删除缓存并中止"""
+    actual = sha256_file(path)
+    if actual.lower() != expected.lower():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f'{label} SHA-256 不匹配: {actual} != {expected}')
+
+
+def _open_write(path, mode='w', encoding='utf-8'):
+    """以最小权限写缓存文件（统一经 os.open 封装）"""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    if 'b' in mode:
+        return os.fdopen(fd, mode)
+    return os.fdopen(fd, mode, encoding=encoding)
+
+
+def _download(url, dest):
+    """固定主机 HTTPS 下载：证书校验主机名，最多 3 次重定向且只允许可信域名"""
+    parsed = urlparse(url)
+    allowed_hosts = {'software.verapdf.org'}
+    host, path = parsed.hostname, parsed.path
+    if parsed.scheme != 'https' or host not in allowed_hosts:
+        raise RuntimeError(f'下载地址不在允许范围: {url}')
+    for _ in range(4):
+        conn = http.client.HTTPSConnection(
+            host, parsed.port or 443, timeout=1800)
+        try:
+            conn.request('GET', path)
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.getheader('Location')
+                if not location:
+                    raise RuntimeError('重定向缺少 Location')
+                target = urlparse(location)
+                if (target.scheme != 'https'
+                        or target.hostname not in allowed_hosts):
+                    raise RuntimeError(f'重定向目标不在允许范围: {location}')
+                host = target.hostname
+                path = target.path or '/'
+                if target.query:
+                    path += '?' + target.query
+                continue
+            if resp.status != 200:
+                raise OSError(f'HTTP {resp.status}')
+            with _open_write(dest, 'wb') as f:
+                shutil.copyfileobj(resp, f)
+            return
+        finally:
+            conn.close()
+    raise RuntimeError('重定向次数过多')
+
+
 def download_installer(dest):
     """下载安装包，失败时重试两次"""
     print('Downloading', INSTALLER_URL, flush=True)
@@ -52,11 +125,8 @@ def download_installer(dest):
     last_err = None
     for attempt in range(3):
         try:
-            req = urllib.request.Request(INSTALLER_URL)
-            with urllib.request.urlopen(req, timeout=1800) as resp:
-                # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-                with open(tmp, 'wb') as f:
-                    shutil.copyfileobj(resp, f)
+            # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
+            _download(INSTALLER_URL, tmp)
             # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
             os.replace(tmp, dest)
             print('Installer saved to', dest, flush=True)
@@ -74,6 +144,7 @@ def ensure_installer():
     # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     if not (os.path.exists(path) and os.path.getsize(path) > 1024 * 1024):
         download_installer(path)
+    verify_sha256(path, INSTALLER_SHA256, 'veraPDF 安装包')
     return path
 
 
@@ -87,6 +158,7 @@ def ensure_cli_jar(installer):
     jar = os.path.join(cache_dir(), 'verapdf-cli-' + VERAPDF_VERSION + '.jar')
     # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
     if os.path.exists(jar) and os.path.getsize(jar) > 1024 * 1024:
+        verify_sha256(jar, CLI_JAR_SHA256, 'veraPDF CLI jar')
         return jar
     print('Extracting CLI jar from', installer, flush=True)
     with zipfile.ZipFile(installer) as outer:
@@ -115,9 +187,10 @@ def ensure_cli_jar(installer):
                         raise RuntimeError('安装器内未找到 CLI 包，含有的条目: '
                                            + ', '.join(iz.namelist()[:30]))
     # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    with open(jar + '.part', 'wb') as f:
+    with _open_write(jar + '.part', 'wb') as f:
         f.write(data)
     os.replace(jar + '.part', jar)
+    verify_sha256(jar, CLI_JAR_SHA256, 'veraPDF CLI jar')
     print('CLI jar saved to', jar, flush=True)
     return jar
 
