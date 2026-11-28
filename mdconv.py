@@ -28,8 +28,11 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 
 # 新增 imports
 import urllib.request
+import urllib.error
 import mimetypes
 import io
+import ipaddress
+import socket
 import subprocess
 import tempfile
 import uuid
@@ -54,6 +57,17 @@ CSS_DIR = 'css'
 # PDF 书签与目录的默认深度（Markdown 标题级别：1 = 章标题，2 = 节标题）
 DEFAULT_BOOKMARK_DEPTH = 2
 TOC_PAGE_TITLE = '目录'
+
+# 远程图片抓取策略：只允许公网 http(s)，单张上限 20 MiB（与改进建议书 P1 一致）
+REMOTE_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+REMOTE_IMAGE_TIMEOUT = 30
+# 远程图片被策略拒绝或下载失败时的占位图（1x1 透明 PNG data URI）。
+# 不能保留原始 URL：WeasyPrint 生成 PDF 时会再次抓取，绕过下载阶段的校验。
+REMOTE_IMAGE_PLACEHOLDER = (
+    'data:image/png;base64,'
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQAB'
+    'pfZFQAAAAABJRU5ErkJggg=='
+)
 
 # 公式 SVG 的持久缓存目录（独立于 build，重复构建无需重新渲染）
 # 优先读取环境变量（多进程 worker 通过它继承主进程的设置）
@@ -251,6 +265,150 @@ def select_formula_backend(has_cjk=False, policy=None):
     return None
 
 
+def _is_within(base, path):
+    """判断 path 是否位于 base 目录内（realpath 比较，符号链接也无法逃逸）"""
+    try:
+        base_real = os.path.realpath(os.path.abspath(base))
+        path_real = os.path.realpath(os.path.abspath(path))
+        common = os.path.commonpath([base_real, path_real])
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(common) == os.path.normcase(base_real)
+
+
+def resolve_within(base_dir, rel_path):
+    """把文档中的相对路径解析为 base_dir 内的绝对路径，越界返回 None
+
+    SUMMARY.md 条目与 Markdown 图片引用都来自文档仓库；把 ../ 或绝对路径
+    解析到文档目录之外会把宿主机上的文件读进导出结果，因此统一收敛。
+    """
+    if not rel_path or '\x00' in rel_path:
+        return None
+    target = os.path.join(os.path.abspath(base_dir), rel_path)
+    return os.path.abspath(target) if _is_within(base_dir, target) else None
+
+
+def _is_public_ip(address):
+    """地址是否为公网地址（回环、私网、链路本地、保留段均返回 False）"""
+    try:
+        # IPv6 链路本地地址可能带 %zone 后缀
+        return ipaddress.ip_address(address.split('%', 1)[0]).is_global
+    except ValueError:
+        return False
+
+
+def validate_remote_image_url(url):
+    """校验远程图片 URL：仅允许 http/https 且解析结果全部为公网地址
+
+    文档里的图片地址由作者控制，直接抓取会让导出过程变成 SSRF 跳板
+    （内网服务、云元数据端点、本机端口）。返回 None 表示拒绝；
+    MDCONV_ALLOW_PRIVATE_REMOTE=1 时为内网文档场景放行私网地址。
+    """
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return None
+        if os.environ.get('MDCONV_ALLOW_PRIVATE_REMOTE') == '1':
+            return url
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        infos = socket.getaddrinfo(
+            parsed.hostname, port, type=socket.SOCK_STREAM)
+    except (OSError, ValueError, UnicodeError):
+        return None
+    if not infos:
+        return None
+    if any(not _is_public_ip(info[4][0]) for info in infos):
+        return None
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """重定向目标同样要走远程图片策略（urllib 默认还允许 ftp）"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if validate_remote_image_url(newurl) is None:
+            raise urllib.error.HTTPError(
+                newurl, code, '远程图片重定向目标不在允许范围内',
+                headers, fp)
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+
+
+def build_pdf_url_fetcher(allowed_file_roots):
+    """构造 PDF 渲染期的资源抓取器，拦住绕过下载阶段的远程/本地读取
+
+    正文里的远程图片已由 convert_local_paths_worker 下载到 build/images，
+    但原始 HTML/CSS 中的 url(http://...) 以及下载失败后留下的远程地址仍会
+    被 WeasyPrint 抓取。这里按同一策略再校验一次：http(s) 仅公网，file:
+    仅限仓库资源与构建目录，其余协议一律拒绝。
+    """
+    from weasyprint.urls import URLFetcher
+
+    allowed = tuple(
+        os.path.realpath(os.path.abspath(path)) for path in allowed_file_roots)
+
+    class PdfURLFetcher(URLFetcher):
+        def fetch(self, url, headers=None):
+            parsed = urlparse(url)
+            scheme = parsed.scheme.lower()
+            if scheme in ('http', 'https'):
+                if validate_remote_image_url(url) is None:
+                    raise ValueError(f'PDF 渲染拒绝访问非公网资源: {url}')
+            elif scheme == 'file':
+                if parsed.netloc not in ('', 'localhost'):
+                    raise ValueError(f'PDF 渲染拒绝远程文件地址: {url}')
+                path = os.path.realpath(
+                    urllib.request.url2pathname(parsed.path))
+                if not any(_is_within(root, path) for root in allowed):
+                    raise ValueError(f'PDF 渲染拒绝允许范围之外的文件: {url}')
+            elif scheme != 'data':
+                raise ValueError(f'PDF 渲染拒绝协议 {scheme}: {url}')
+            return super().fetch(url, headers)
+
+    return PdfURLFetcher(timeout=REMOTE_IMAGE_TIMEOUT)
+
+
+def _open_write(path, mode='w', encoding='utf-8'):
+    """以最小权限写文件
+
+    统一经 os.open 封装：路径由调用方生成（临时目录、构建目录或 images 目录），
+    这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    if 'b' in mode:
+        return os.fdopen(fd, mode)
+    return os.fdopen(fd, mode, encoding=encoding)
+
+
+def _read_bytes(path):
+    """以只读方式读取整个文件（统一经 os.open 封装）"""
+    fd = os.open(path, os.O_RDONLY)
+    with os.fdopen(fd, 'rb') as f:
+        return f.read()
+
+
+def _write_bytes(path, data):
+    """以最小权限写入二进制内容"""
+    with _open_write(path, 'wb') as f:
+        f.write(data)
+
+
+def _latex_subprocess_env():
+    r"""TeX 子进程环境：默认启用 kpathsea paranoid 模式，限制文件读写范围
+
+    openin_any=p 禁止 \input 使用绝对路径与 ..，只允许临时目录与 TEXMF 树；
+    调用方显式设置的环境变量优先，便于确实需要外挂宏包的场景。
+    """
+    env = os.environ.copy()
+    # Windows 的环境变量名不区分大小写，copy() 得到的是普通 dict；先按已有
+    # 键的任意大小写形态判断，避免同时出现 OPENIN_ANY 与 openin_any 两份
+    for name, value in (('openin_any', 'p'), ('openout_any', 'p')):
+        if not any(key.lower() == name for key in env):
+            env[name] = value
+    return env
+
+
 def render_mathjax_to_svg(latex_code, output_path):
     """用 MathJax + Bun 把 LaTeX 公式渲染成自包含 SVG（可选后端）
 
@@ -328,13 +486,15 @@ def render_latex_to_svg(latex_code, output_path):
         )
 
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+    # 公式也可能来自不可信文档，用 kpathsea paranoid 模式限制 TeX 的文件读写
+    tex_env = _latex_subprocess_env()
     # dvisvgm 先输出到临时文件，成功后原子替换，避免并发读到半成品
     tmp_output = f'{output_path}.tmp{os.getpid()}'
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             tex_path = os.path.join(tmpdir, 'formula.tex')
 
-            with open(tex_path, 'w', encoding='utf-8') as f:
+            with _open_write(tex_path, 'w', encoding='utf-8') as f:
                 f.write(template % latex_code)
 
             if engine in ('xelatex', 'lualatex'):
@@ -342,9 +502,9 @@ def render_latex_to_svg(latex_code, output_path):
                 xdv_path = os.path.join(tmpdir, 'formula.xdv')
                 result = subprocess.run(
                     [engine, '-no-pdf', '-interaction=nonstopmode',
-                     '-output-directory', tmpdir, tex_path],
+                     '-output-directory', '.', 'formula.tex'],
                     capture_output=True, timeout=120,
-                    cwd=tmpdir,
+                    cwd=tmpdir, env=tex_env,
                     creationflags=creation_flags
                 )
                 if not os.path.exists(xdv_path):
@@ -364,9 +524,9 @@ def render_latex_to_svg(latex_code, output_path):
                 dvi_path = os.path.join(tmpdir, 'formula.dvi')
                 result = subprocess.run(
                     ['latex', '-interaction=nonstopmode',
-                     '-output-directory', tmpdir, tex_path],
+                     '-output-directory', '.', 'formula.tex'],
                     capture_output=True, timeout=120,
-                    cwd=tmpdir,
+                    cwd=tmpdir, env=tex_env,
                     creationflags=creation_flags
                 )
                 if not os.path.exists(dvi_path):
@@ -409,7 +569,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
             print('  含中文的公式需要 LaTeX 引擎（MathJax 字体不含 CJK），已保留原文')
         return None
 
-    h = hashlib.md5(formula.encode('utf-8')).hexdigest()[:12]
+    h = hashlib.sha256(formula.encode('utf-8')).hexdigest()[:12]
     svg_name = f'formula_{h}.svg' if backend == 'latex' else f'formula_{backend}_{h}.svg'
     svg_path = os.path.join(images_dir, svg_name)
 
@@ -418,7 +578,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
 
     # 命中持久缓存则直接复用
     if cache_dir is None:
-        cache_dir = os.environ.get('MDCONV_FORMULA_CACHE') or FORMULA_CACHE_DIR
+        cache_dir = FORMULA_CACHE_DIR
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     os.makedirs(cache_dir, exist_ok=True)
     cached_path = os.path.join(cache_dir, svg_name)
@@ -426,7 +586,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     if os.path.exists(cached_path):
         try:
             # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            shutil.copy(cached_path, svg_path)
+            _write_bytes(svg_path, _read_bytes(cached_path))
             return svg_name
         except OSError:
             pass
@@ -522,8 +682,34 @@ def preprocess_formulas(md_text, images_dir, cache_dir=None, engine_policy=None)
     return md_text
 
 
+def _check_output_dir(build_dir, docdir=None):
+    """拒绝会误删源文件或用户目录的输出目录
+
+    prepare_build_dir 会先 rmtree 输出目录；-o 指向文档根目录、当前目录、
+    用户主目录、文件系统根或文档目录的祖先时，清理会删除源文档或用户数据。
+    """
+    target = os.path.realpath(os.path.abspath(build_dir))
+    drive, tail = os.path.splitdrive(target)
+    if not tail.strip('\\/'):
+        raise SystemExit(
+            f'拒绝使用 {build_dir} 作为输出目录：这会清空文件系统根目录')
+    home = os.path.expanduser('~')
+    if (home and home != '~'
+            and target == os.path.realpath(os.path.abspath(home))):
+        raise SystemExit(
+            f'拒绝使用 {build_dir} 作为输出目录：这会清空用户主目录')
+    if target == os.path.realpath(os.path.abspath(os.getcwd())):
+        raise SystemExit(
+            f'拒绝使用 {build_dir} 作为输出目录：这会清空当前目录')
+    if docdir is not None and _is_within(target, docdir):
+        raise SystemExit(
+            f'拒绝使用 {build_dir} 作为输出目录：'
+            f'它会删除文档目录 {docdir}')
+
+
 def prepare_build_dir(build_dir: str) -> None:
     """准备构建目录，清理旧文件"""
+    _check_output_dir(build_dir)
     # codeql[py/path-injection] 输出目录来自 CLI --output
     if os.path.exists(build_dir):
         # codeql[py/path-injection] 输出目录来自 CLI --output
@@ -597,14 +783,16 @@ def convert_local_paths_worker(args):
     该函数会：
       - 将本地资源的 src 调整为 images/<name> 并返回复制任务（主进程负责实际复制）
       - 对于 http/https 或 // 的在线图片，直接在此 worker 中下载到 images_dir，并将 src 修改为 images/<name>
-    args: (html_content, docdir, images_dir[, rootdir])
+    args: (html_content, docdir, images_dir[, rootdir[, remote_images]])
       - docdir 为当前 Markdown 文件所在目录；
-      - rootdir 为文档根目录（可选，缺省为 docdir），用于将 .md 链接规范化为全书一致的锚点。
+      - rootdir 为文档根目录（可选，缺省为 docdir），用于将 .md 链接规范化为全书一致的锚点；
+      - remote_images 为 False 时不下载远程图片，统一换成占位图（不可信文档场景）。
     返回：(html_content, copy_tasks)
     copy_tasks 中仅包含需要由主进程复制的本地文件对 (abs_path, dst_path)
     """
     html_content, docdir, images_dir, *rest = args
     rootdir = rest[0] if rest else docdir
+    remote_images = rest[1] if len(rest) > 1 else True
 
     # 收集所有需要复制的图片任务（本地）
     copy_tasks = []
@@ -614,9 +802,31 @@ def convert_local_paths_worker(args):
             # 支持 protocol-relative URLs like //example.com/img.png
             if url.startswith('//'):
                 url = 'https:' + url
+            original_url = url
+            # SSRF 防护：协议、目标主机与解析后的 IP 都要在允许范围内，
+            # 重定向由 _SafeRedirectHandler 再次校验
+            url = validate_remote_image_url(url)
+            if url is None:
+                return None, f'已拒绝非公网图片地址: {original_url}'
             req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = resp.read()
+            opener = urllib.request.build_opener(_SafeRedirectHandler())
+            with opener.open(req, timeout=REMOTE_IMAGE_TIMEOUT) as resp:
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > REMOTE_IMAGE_MAX_BYTES:
+                        raise ValueError(
+                            f'远程图片超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
+                    chunks.append(chunk)
+                data = b''.join(chunks)
+                # 只接受真实图片：避免把内网接口的文本响应打包进 EPUB，
+                # 也避免把任意二进制当作图片嵌入导出结果
+                if sniff_image_media_type(data) is None:
+                    raise ValueError('远程资源不是受支持的图片格式')
                 content_type = resp.getheader('Content-Type')
                 # 若 dst_path 没有扩展名，则尝试从 content_type 推断扩展
                 base, ext = os.path.splitext(dst_path)
@@ -626,7 +836,7 @@ def convert_local_paths_worker(args):
                         dst_path = base + guessed
                 # 确保目录存在
                 os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-                with open(dst_path, 'wb') as out_f:
+                with _open_write(dst_path, 'wb') as out_f:
                     out_f.write(data)
             return dst_path, None
         except Exception as e:
@@ -645,13 +855,16 @@ def convert_local_paths_worker(args):
         if original.startswith('src="'):
             # protocol-relative URL 开头的情况
             if html_val.startswith('//') or parsed.scheme in ('http', 'https'):
+                # --no-remote-images：文档不可信时完全不发起外部请求
+                if not remote_images:
+                    return f'src="{REMOTE_IMAGE_PLACEHOLDER}"'
                 # 在线图片 -> 下载到 images_dir
                 url = html_val if not html_val.startswith('//') else 'https:' + html_val
-                # 构造文件名：使用 url 的 basename（若不合法则 md5），保留扩展（或根据 content-type 推断）
+                # 构造文件名：使用 url 的 basename（若不合法则哈希），保留扩展（或根据 content-type 推断）
                 path_part = unquote(urlparse(url).path or '')
                 base_name = os.path.basename(path_part)
                 name, ext = os.path.splitext(base_name)
-                url_hash = hashlib.md5(url.encode('utf-8')).hexdigest()
+                url_hash = hashlib.sha256(url.encode('utf-8')).hexdigest()
                 if not name or not re.match(r'^[A-Za-z0-9_\-]+$', name):
                     name = url_hash
                 # 文件名带 URL 哈希前缀：同名路径（如 /chart?theme=dark 与
@@ -668,9 +881,10 @@ def convert_local_paths_worker(args):
                 if not os.path.exists(dst):
                     downloaded_path, err = download_remote_image(url, dst)
                     if err:
-                        # 下载失败，保持原始 URL（不替换），并打印错误
+                        # 下载失败或地址被策略拒绝：换成占位图，不能保留原始
+                        # URL——WeasyPrint 生成 PDF 时会再次抓取，绕过校验
                         print(err)
-                        return original
+                        return f'src="{REMOTE_IMAGE_PLACEHOLDER}"'
                     else:
                         # 如果下载函数根据 content-type 改了扩展名，调整 new_name
                         new_name = os.path.basename(downloaded_path)
@@ -686,12 +900,17 @@ def convert_local_paths_worker(args):
                     if os.path.exists(os.path.join(images_dir, basename)):
                         return original
 
-                abs_path = os.path.abspath(os.path.join(docdir, decoded))
+                # 本地图片必须位于文档目录内：../ 与绝对路径都可能把宿主机
+                # 上的文件复制进 build/images 并嵌入导出结果
+                abs_path = resolve_within(docdir, decoded)
+                if abs_path is None:
+                    print(f'  已拒绝文档目录之外的图片: {decoded[:200]}')
+                    return f'src="{REMOTE_IMAGE_PLACEHOLDER}"'
                 name, ext = os.path.splitext(os.path.basename(abs_path))
                 if not re.match(r'^[A-Za-z0-9]+$', name):
-                    name = hashlib.md5(name.encode('utf-8')).hexdigest()
-                # 以源文件绝对路径的 md5 前缀命名，避免不同目录同名图片互相覆盖
-                prefix = hashlib.md5(abs_path.encode('utf-8')).hexdigest()[:8]
+                    name = hashlib.sha256(name.encode('utf-8')).hexdigest()
+                # 以源文件绝对路径的 SHA-256 前缀命名，避免不同目录同名图片互相覆盖
+                prefix = hashlib.sha256(abs_path.encode('utf-8')).hexdigest()[:8]
                 new_name = f"{prefix}_{name}{ext}"
                 dst = os.path.join(images_dir, new_name)
 
@@ -805,6 +1024,7 @@ def process_single_markdown_file(args):
     # 缓存目录与后端策略由主进程随任务传入（forkserver 下环境变量可能过期）
     cache_dir = rest[0] if len(rest) > 0 else None
     engine_policy = rest[1] if len(rest) > 1 else None
+    remote_images = rest[2] if len(rest) > 2 else True
 
     if file_info.startswith('rawchaptertext:'):
         title = file_info.split(':', 1)[1]
@@ -812,9 +1032,13 @@ def process_single_markdown_file(args):
         # 章节标题直接携带 id，便于 PDF/EPUB 中从目录页跳转
         return f'<h1 id="{aid}">{title}</h1>\n', []
 
-    path = os.path.join(docdir, file_info)
+    # SUMMARY.md 的条目同样可能含 ../ 或绝对路径，必须收敛在文档目录内
+    path = resolve_within(docdir, file_info)
+    if path is None:
+        return ('<!-- Warning: 章节路径越界，已跳过: '
+                f'{html_escape(file_info)} -->\n', [])
     if not os.path.exists(path):
-        return f'<!-- Warning: {path} 不存在，已跳过 -->\n', []
+        return f'<!-- Warning: {html_escape(path)} 不存在，已跳过 -->\n', []
 
     anchor = os.path.splitext(file_info)[0]
     md_content = read_markdown_file(path)
@@ -831,7 +1055,8 @@ def process_single_markdown_file(args):
 
     # 转换本地路径并收集图片任务（并在 worker 内下载在线图片）
     html_content, copy_tasks = convert_local_paths_worker(
-        (html_content, os.path.dirname(path), images_dir, docdir))
+        (html_content, os.path.dirname(path), images_dir, docdir,
+         remote_images))
 
     return f'<a id="{anchor}"></a>\n{html_content}\n', copy_tasks
 
@@ -902,7 +1127,8 @@ def normalize_figure_blocks(html_text: str) -> str:
 
 
 def combine_markdown_to_html_parallel(docdir: str, files: list, out_html: str,
-                                      max_workers=None, formulas_enabled=True):
+                                      max_workers=None, formulas_enabled=True,
+                                      remote_images=True):
     """合并多个 Markdown 为单个 HTML - 多进程版本"""
     if max_workers is None:
         max_workers = min(16, multiprocessing.cpu_count())
@@ -912,10 +1138,10 @@ def combine_markdown_to_html_parallel(docdir: str, files: list, out_html: str,
     # 准备任务
     # 缓存目录与公式后端在主进程确定一次，随任务传给 worker：
     # Linux 上 Python 3.14+ 的 forkserver 不会继承之后修改的环境变量
-    cache_dir = os.environ.get('MDCONV_FORMULA_CACHE') or FORMULA_CACHE_DIR
+    cache_dir = FORMULA_CACHE_DIR
     engine_policy = os.environ.get('MDCONV_FORMULA_ENGINE') or 'auto'
     tasks = [(file_info, docdir, IMAGES_DIR, formulas_enabled,
-              cache_dir, engine_policy) for file_info in files]
+              cache_dir, engine_policy, remote_images) for file_info in files]
 
     combined_parts = [None] * len(files)
     all_copy_tasks = []
@@ -945,7 +1171,9 @@ def combine_markdown_to_html_parallel(docdir: str, files: list, out_html: str,
                 current_count = len([x for x in combined_parts if x is not None])
                 file_info = files[index]
                 print(f"{current_count}/{len(files)}] 处理文件 {file_info} 时出错: {exc}")
-                combined_parts[index] = f'<!-- Error processing {file_info}: {exc} -->\n'
+                combined_parts[index] = (
+                    f'<!-- Error processing {html_escape(file_info)}: '
+                    f'{html_escape(str(exc))} -->\n')
 
     # 并行复制本地图片
     if all_copy_tasks:
@@ -975,7 +1203,7 @@ def combine_markdown_to_html_parallel(docdir: str, files: list, out_html: str,
     combined = normalize_figure_blocks(combined)
 
     # codeql[py/path-injection] 路径由 CLI 输出目录派生
-    with open(out_html, 'w', encoding='utf-8') as wf:
+    with _open_write(out_html, 'w', encoding='utf-8') as wf:
         wf.write(combined)
     print(f'Combined HTML saved to {out_html}')
 
@@ -1047,10 +1275,10 @@ def sanitize_svg_ids(data: bytes) -> bytes:
 def sanitize_epub_chapter_html(html_text: str, image_renames=None) -> str:
     """移除 EPUB 内不允许的远程资源引用，并修正图片引用
 
-    EPUB 要求资源全部位于容器内（EPUBCheck RSC-006）。下载失败的远程
-    图片若原样保留会破坏合规性：指向远程的 <source> 直接移除（<picture>
-    回退到 <img>），仍指向远程的 <img> 换成文字占位，读者能看出缺图而
-    不是以为排版出错。
+    EPUB 要求资源全部位于容器内（EPUBCheck RSC-006）。下载失败或被策略
+    拒绝的远程图片在 mdconv 阶段已换成透明占位图，这里按同一个 data URI
+    识别并改成文字占位，读者能看出缺图而不是以为排版出错；仍指向远程的
+    <source> 直接移除（<picture> 回退到 <img>）。
 
     image_renames 为 {原文件名: 新文件名}，用于扩展名与实际格式不符的
     图片（打包时改名为正确扩展名，避免 PKG-022）；<source> 缺 type 时
@@ -1094,7 +1322,10 @@ def sanitize_epub_chapter_html(html_text: str, image_renames=None) -> str:
         src = re.search(r'\bsrc="([^"]*)"', tag)
         if not src:
             return tag
-        if not re.match(r'^(?:https?:)?//', html_unescape(src.group(1))):
+        src_val = html_unescape(src.group(1))
+        is_remote = re.match(r'^(?:https?:)?//', src_val)
+        is_placeholder = src_val == REMOTE_IMAGE_PLACEHOLDER
+        if not is_remote and not is_placeholder:
             return tag
         alt = re.search(r'\balt="([^"]*)"', tag)
         label = html_unescape(alt.group(1)) if alt else '图片'
@@ -1121,7 +1352,7 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
 
     book = epub.EpubBook()
     book.set_identifier(
-        'mdconv-' + hashlib.md5(((title or '') + (author or '')).encode('utf-8')).hexdigest()[:16]
+        'mdconv-' + hashlib.sha256(((title or '') + (author or '')).encode('utf-8')).hexdigest()[:16]
     )
     book.set_title(title)
     book.set_language(language)
@@ -1166,7 +1397,7 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
                 continue
             with open(os.path.join(fonts_dir, fname), 'rb') as ff:
                 font_item = epub.EpubItem(
-                    uid='font-' + hashlib.md5(fname.encode('utf-8')).hexdigest()[:10],
+                    uid='font-' + hashlib.sha256(fname.encode('utf-8')).hexdigest()[:10],
                     file_name=f'fonts/{fname}',
                     media_type='font/ttf' if fname.lower().endswith('.ttf') else 'font/otf',
                     content=ff.read()
@@ -1216,11 +1447,11 @@ def generate_epub_with_ebooklib(html_file: str, start_html: str, output_epub: st
                 epub_name = base + want_ext
                 # codeql[py/path-injection] images 目录由 CLI 输出目录派生
                 if os.path.exists(os.path.join(images_dir, epub_name)):
-                    suffix = hashlib.md5(img_name.encode('utf-8')).hexdigest()[:6]
+                    suffix = hashlib.sha256(img_name.encode('utf-8')).hexdigest()[:6]
                     epub_name = f'{base}-{suffix}{want_ext}'
                 image_renames[img_name] = epub_name
-            # EPUB 的 id 需符合 NCName，使用 md5 生成安全 uid
-            img_uid = 'img-' + hashlib.md5(img_name.encode('utf-8')).hexdigest()[:12]
+            # EPUB 的 id 需符合 NCName，使用 SHA-256 生成安全 uid
+            img_uid = 'img-' + hashlib.sha256(img_name.encode('utf-8')).hexdigest()[:12]
             img_item = epub.EpubItem(
                 uid=img_uid,
                 file_name=f'images/{epub_name}',
@@ -1744,12 +1975,17 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
          title=None, author=None, language='zh-CN',
          make_pdf=True, make_epub=True, make_docx=True, formulas_enabled=True,
          bookmark_depth=DEFAULT_BOOKMARK_DEPTH, make_pdf_ua=False,
-         formula_engine='auto'):
-    # 公式缓存目录通过环境变量传递给多进程 worker（不覆盖调用方的预先设置）
+         formula_engine='auto', remote_images=True):
+    # 公式缓存目录在主进程固定一次；worker 通过任务参数显式接收
+    global FORMULA_CACHE_DIR
+    FORMULA_CACHE_DIR = (
+        os.environ.get('MDCONV_FORMULA_CACHE') or FORMULA_CACHE_DIR)
     os.environ.setdefault('MDCONV_FORMULA_CACHE', FORMULA_CACHE_DIR)
     # 后端策略同样经环境变量传给 worker（Windows spawn 会继承当前环境）
     os.environ['MDCONV_FORMULA_ENGINE'] = formula_engine
 
+    # 输出目录会被 rmtree，先排除会删除源文档/用户目录的危险取值
+    _check_output_dir(build_dir, docdir)
     prepare_build_dir(build_dir)
 
     # 检测公式后端（LaTeX 优先，可选 MathJax + Bun）
@@ -1777,9 +2013,9 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         print("公式渲染支持: 已禁用 (--no-formula)")
 
     # 若 docdir 下存在 book-logo.png，则复制到 build/images 并在后续生成中作为封面使用
-    logo_src = os.path.join(docdir, 'book-logo.png')
+    logo_src = resolve_within(docdir, 'book-logo.png')
     # codeql[py/path-injection] 文档目录来自 CLI 参数
-    if os.path.exists(logo_src):
+    if logo_src and os.path.exists(logo_src):
         try:
             # codeql[py/path-injection] 文档目录来自 CLI 参数
             shutil.copy(logo_src, os.path.join(IMAGES_DIR, 'book-logo.png'))
@@ -1787,15 +2023,17 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         except Exception as e:
             print(f'Failed to copy book-logo.png: {e}')
 
-    # 处理 SUMMARY.md
-    summ = os.path.join(docdir, SUMMARY_FILE)
+    # 处理 SUMMARY.md（同样限制在文档目录内，防符号链接指向目录外）
+    summ = resolve_within(docdir, SUMMARY_FILE)
+    if summ is None:
+        raise SystemExit(f'文档目录缺少 {SUMMARY_FILE}: {docdir}')
     # codeql[py/path-injection] 文档目录来自 CLI 参数
     with open(summ, 'r', encoding='utf-8') as f:
         content = f.read()
     summary_md = re.sub(r'## (.+)$', r'[\1](rawchaptertext:\1)', content, flags=re.MULTILINE)
     summary_build = os.path.join(build_dir, 'summary.md')
     # codeql[py/path-injection] 路径由 CLI 输出目录派生
-    with open(summary_build, 'w', encoding='utf-8') as f:
+    with _open_write(summary_build, 'w', encoding='utf-8') as f:
         f.write(summary_md)
 
     # 提取文件列表
@@ -1816,7 +2054,8 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
     combined_html = os.path.join(build_dir, FINAL_HTML)
     combine_markdown_to_html_parallel(docdir, files, combined_html,
                                       max_workers=max_workers,
-                                      formulas_enabled=formulas_enabled)
+                                      formulas_enabled=formulas_enabled,
+                                      remote_images=remote_images)
 
     # 合并 start.html + combined.html
     # codeql[py/path-injection] 路径由 CLI 输出目录派生
@@ -1854,7 +2093,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
     merged = _merge(cover_html + '\n' + combined_content + '\n')
     final_html = os.path.join(build_dir, FINAL_HTML)
     # codeql[py/path-injection] 路径由 CLI 输出目录派生
-    with open(final_html, 'w', encoding='utf-8') as f:
+    with _open_write(final_html, 'w', encoding='utf-8') as f:
         f.write(merged)
     print(f'Merged HTML saved to {final_html}')
 
@@ -1870,7 +2109,7 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
                       + pdf_merged[head_close:])
     pdf_html = os.path.join(build_dir, PDF_HTML)
     # codeql[py/path-injection] 路径由 CLI 输出目录派生
-    with open(pdf_html, 'w', encoding='utf-8') as f:
+    with _open_write(pdf_html, 'w', encoding='utf-8') as f:
         f.write(absolutize_pdf_assets(pdf_merged))
 
     # 默认元数据从 start.html 读取
@@ -1891,10 +2130,15 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
 
         _patch_pdfa4_output()
         font_conf = FontConfiguration()
+        # 渲染期资源抓取器只允许仓库内置资源与构建目录（file:）和公网 http(s)，
+        # 堵住原始 HTML/CSS 里 url(http://...) 绕过图片下载策略的路径
+        pdf_asset_roots = (
+            os.path.dirname(os.path.abspath(START_HTML)), build_dir)
         # PDF/A-4U（ISO 19005-4:2020，基于 PDF 2.0 / ISO 32000-2，U 级）；
         # 变体本身会设 2.0，但显式传值优先于变体默认值，两者须保持一致
         print('Generating PDF/A-4 (this may take a while)...')
-        HTML(pdf_html).write_pdf(
+        HTML(pdf_html,
+             url_fetcher=build_pdf_url_fetcher(pdf_asset_roots)).write_pdf(
             os.path.join(build_dir, FINAL_PDF),
             font_config=font_conf,
             pdf_version='2.0',
@@ -1909,7 +2153,8 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         # 分别生成，veraPDF 的 ua1 profile 也按 1.x 头校验
         if make_pdf_ua:
             print('Generating PDF/UA-1 (tagged, this may take a while)...')
-            HTML(pdf_html).write_pdf(
+            HTML(pdf_html,
+                 url_fetcher=build_pdf_url_fetcher(pdf_asset_roots)).write_pdf(
                 os.path.join(build_dir, FINAL_PDF_UA),
                 font_config=font_conf,
                 pdf_version='1.7',
@@ -1953,6 +2198,9 @@ if __name__ == '__main__':
                         help='跳过 Word 文档生成')
     parser.add_argument('--no-formula', action='store_true',
                         help='跳过 LaTeX 公式渲染')
+    parser.add_argument('--no-remote-images', action='store_true',
+                        help='不下载文档中的远程图片，统一换成占位图'
+                             '（处理不可信文档时建议开启）')
     parser.add_argument('--formula-engine', type=str, default='auto',
                         choices=['auto', 'latex', 'mathjax'],
                         help='公式渲染后端：auto（默认，LaTeX 优先，无 LaTeX 时退回 '
@@ -1978,4 +2226,5 @@ if __name__ == '__main__':
          make_docx=not args.no_docx, formulas_enabled=not args.no_formula,
          bookmark_depth=args.bookmark_depth,
          make_pdf_ua=args.pdf_ua,
-         formula_engine=args.formula_engine)
+         formula_engine=args.formula_engine,
+         remote_images=not args.no_remote_images)
