@@ -10,57 +10,87 @@ EPUBCheck 是 W3C 官方的 EPUB 一致性检查器，zip 发行包从 GitHub Re
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.request
 import zipfile
 
+from verifier_common import (
+    MAX_VERIFY_BYTES,
+    cache_dir,
+    cache_lock,
+    download_fixed_host,
+    open_write,
+    sha256_file,
+    verify_sha256,
+)
+
 EPUBCHECK_VERSION = '5.2.1'
+# 完整 URL 直接写成字面量：静态扫描可确认协议与主机，不经过运行时拼接
 RELEASE_URL = ('https://github.com/w3c/epubcheck/releases/download/'
-               'v{0}/epubcheck-{0}.zip').format(EPUBCHECK_VERSION)
+               'v5.2.1/epubcheck-5.2.1.zip')
+# 发行包与解包出的 epubcheck.jar 的 SHA-256：2026-11-28 从固定版本完整
+# 下载后计算。升级 EPUBCHECK_VERSION 时必须同时更新两个值；校验失败即
+# 删除缓存并中止，避免执行被替换的 jar。
+EPUBCHECK_ZIP_SHA256 = (
+    '0532f6291faa2bb729dd253f958868a2a57dbd2c32f881a97c7c980c5940309e')
+EPUBCHECK_JAR_SHA256 = (
+    '11221853fa244592845210df9b6ce401f516aeae3775a3c086e29fbe41832837')
+# GitHub Release 资产会 302 到以下对象存储域名
+ALLOWED_HOSTS = {
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+}
 
 
-def cache_dir():
-    """发行包与解压结果统一缓存在系统临时目录的 epubcheck/ 下"""
-    d = os.path.join(tempfile.gettempdir(), 'epubcheck')
-    os.makedirs(d, exist_ok=True)
-    return d
+def cache_root():
+    """发行包、解压结果与锁共用的用户缓存目录（0700）"""
+    return cache_dir('epubcheck', 'EPUBCHECK_CACHE')
+
+
+def download_release(dest):
+    """下载发行包，失败时重试两次"""
+    print('Downloading', RELEASE_URL, flush=True)
+    tmp = dest + '.part' + str(os.getpid())
+    last_err = None
+    for attempt in range(3):
+        try:
+            download_fixed_host(RELEASE_URL, tmp, ALLOWED_HOSTS, timeout=1200)
+            os.replace(tmp, dest)
+            break
+        except OSError as err:
+            last_err = err
+            print('Download attempt %d failed: %s' % (attempt + 1, err),
+                  flush=True)
+            time.sleep(5)
+    else:
+        raise RuntimeError('EPUBCheck 下载失败: %s' % last_err)
 
 
 def ensure_epubcheck():
     """下载并解压发行包，返回 epubcheck.jar 的路径"""
-    root = cache_dir()
-    jar = os.path.join(root, 'epubcheck-' + EPUBCHECK_VERSION,
-                       'epubcheck.jar')
-    if os.path.exists(jar):
-        return jar
-    dest = os.path.join(root, 'epubcheck-' + EPUBCHECK_VERSION + '.zip')
-    if not (os.path.exists(dest) and os.path.getsize(dest) > 1024 * 1024):
-        print('Downloading', RELEASE_URL, flush=True)
-        tmp = dest + '.part'
-        last_err = None
-        for attempt in range(3):
+    root = cache_root()
+    jar = os.path.join(
+        root, 'epubcheck-' + EPUBCHECK_VERSION, 'epubcheck.jar')
+    with cache_lock(root):
+        if os.path.exists(jar):
             try:
-                req = urllib.request.Request(RELEASE_URL)
-                with urllib.request.urlopen(req, timeout=1200) as resp, \
-                        open(tmp, 'wb') as f:
-                    shutil.copyfileobj(resp, f)
-                os.replace(tmp, dest)
-                break
-            except OSError as err:
-                last_err = err
-                print('Download attempt %d failed: %s' % (attempt + 1, err),
-                      flush=True)
-                time.sleep(5)
-        else:
-            raise RuntimeError('EPUBCheck 下载失败: %s' % last_err)
-    with zipfile.ZipFile(dest) as z:
-        z.extractall(root)
-    if not os.path.exists(jar):
-        raise RuntimeError('解压后未找到 epubcheck.jar，缓存目录: ' + root)
+                verify_sha256(jar, EPUBCHECK_JAR_SHA256, 'EPUBCheck jar')
+                return jar
+            except RuntimeError:
+                pass  # 上次解压中断/被替换，重新从已验证的 zip 解压
+        dest = os.path.join(
+            root, 'epubcheck-' + EPUBCHECK_VERSION + '.zip')
+        if not (os.path.exists(dest) and os.path.getsize(dest) > 1024 * 1024):
+            download_release(dest)
+        verify_sha256(dest, EPUBCHECK_ZIP_SHA256, 'EPUBCheck 发行包')
+        with zipfile.ZipFile(dest) as z:
+            # extractall 会剥离绝对路径与 .. 段（Python 3.6.2+），不会写出缓存目录
+            z.extractall(root)
+        if not os.path.exists(jar):
+            raise RuntimeError('解压后未找到 epubcheck.jar，缓存目录: ' + root)
+        verify_sha256(jar, EPUBCHECK_JAR_SHA256, 'EPUBCheck jar')
     return jar
 
 

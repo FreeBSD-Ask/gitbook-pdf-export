@@ -3,7 +3,7 @@
 """下载 veraPDF CLI 并对给定 PDF 执行 PDF/A 校验（CI 与本地复检共用）。
 
 安装包从 software.verapdf.org 下载（固定版本，保证校验结果可复现），
-缓存到系统临时目录后从中提取 CLI fat jar，再以 -f 指定的 flavour 校验；
+缓存到用户缓存目录后从中提取 CLI fat jar，再以 -f 指定的 flavour 校验；
 文本报告首行为 PASSED/FAILED，不合规时以非零码退出。
 
 用法：python tests/verapdf_cli.py <pdf路径> [-f 4]
@@ -12,52 +12,52 @@
 import argparse
 import io
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
-import urllib.request
 import zipfile
+
+from verifier_common import (
+    MAX_VERIFY_BYTES,
+    cache_dir,
+    cache_lock,
+    download_fixed_host,
+    open_write,
+    sha256_file,
+    verify_sha256,
+)
 
 # 固定版本号：/rel 指向最新版会随上游发版漂移，导致校验结果不可复现
 VERAPDF_VERSION = '1.30.4'
-# 下载目录按 major.minor 划分（1.30.4 的安装包位于 releases/1.30/ 下）
-_RELEASE_DIR = '.'.join(VERAPDF_VERSION.split('.')[:2])
-INSTALLER_URL = ('https://software.verapdf.org/releases/{0}/'
-                 'verapdf-greenfield-{1}-installer.zip').format(
-                     _RELEASE_DIR, VERAPDF_VERSION)
+# 完整 URL 直接写成字面量：静态扫描可确认协议与主机，不经过运行时拼接
+INSTALLER_URL = ('https://software.verapdf.org/releases/1.30/'
+                 'verapdf-greenfield-1.30.4-installer.zip')
+# 安装包与提取出的 CLI jar 的 SHA-256：2026-11-28 从上述固定版本完整下载后
+# 计算。升级 VERAPDF_VERSION 时必须同时更新两个值；校验失败即删除缓存并
+# 中止，避免执行被替换/劫持的 jar。
+INSTALLER_SHA256 = (
+    '04415ef3f149526a3048b9889723e81320ddf013bd891bcc7f0f297f3eadcc23')
+CLI_JAR_SHA256 = (
+    '63495072bc237db570717e8c016be27eb59bb943a3208e449824abbd214ac82f')
 # 安装器为 IzPack 结构，CLI fat jar 位于 resources/packs/pack-veraPDF CLI
 CLI_PACK_SUFFIX = 'pack-veraPDF CLI'
 CLI_MAIN_CLASS = 'org.verapdf.apps.GreenfieldCliWrapper'
 
 
-def cache_dir():
-    """安装包与提取出的 jar 统一缓存复用
-
-    默认放在系统临时目录；CI 通过 VERAPDF_CLI_CACHE 指向工作区内的
-    持久路径，配合 actions/cache 免去每次构建重新下载 33MB 安装包。
-    """
-    d = os.environ.get('VERAPDF_CLI_CACHE') or os.path.join(
-        tempfile.gettempdir(), 'verapdf-cli')
-    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    os.makedirs(d, exist_ok=True)
-    return d
+def cache_root():
+    """安装包、jar 与锁共用的用户缓存目录（0700）"""
+    return cache_dir('verapdf-cli', 'VERAPDF_CLI_CACHE')
 
 
 def download_installer(dest):
     """下载安装包，失败时重试两次"""
     print('Downloading', INSTALLER_URL, flush=True)
-    tmp = dest + '.part'
+    tmp = dest + '.part' + str(os.getpid())
     last_err = None
     for attempt in range(3):
         try:
-            req = urllib.request.Request(INSTALLER_URL)
-            with urllib.request.urlopen(req, timeout=1800) as resp:
-                # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-                with open(tmp, 'wb') as f:
-                    shutil.copyfileobj(resp, f)
-            # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
+            download_fixed_host(
+                INSTALLER_URL, tmp, {'software.verapdf.org'}, timeout=1800)
             os.replace(tmp, dest)
             print('Installer saved to', dest, flush=True)
             return
@@ -70,10 +70,18 @@ def download_installer(dest):
 
 
 def ensure_installer():
-    path = os.path.join(cache_dir(), 'verapdf-installer-' + VERAPDF_VERSION + '.zip')
-    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    if not (os.path.exists(path) and os.path.getsize(path) > 1024 * 1024):
+    root = cache_root()
+    path = os.path.join(
+        root, 'verapdf-installer-' + VERAPDF_VERSION + '.zip')
+    with cache_lock(root):
+        if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
+            try:
+                verify_sha256(path, INSTALLER_SHA256, 'veraPDF 安装包')
+                return path
+            except RuntimeError:
+                pass  # 摘要不符时 verify 已删除缓存，重新下载
         download_installer(path)
+        verify_sha256(path, INSTALLER_SHA256, 'veraPDF 安装包')
     return path
 
 
@@ -84,41 +92,51 @@ def ensure_cli_jar(installer):
     resources/packs/ 下；1.30 起是引导包（verapdf-install 脚本 +
     verapdf-izpack-installer-*.jar），真正的 pack 在内层 jar 中。
     """
-    jar = os.path.join(cache_dir(), 'verapdf-cli-' + VERAPDF_VERSION + '.jar')
-    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    if os.path.exists(jar) and os.path.getsize(jar) > 1024 * 1024:
-        return jar
-    print('Extracting CLI jar from', installer, flush=True)
-    with zipfile.ZipFile(installer) as outer:
-        names = outer.namelist()
-        packs = [n for n in names if n.endswith(CLI_PACK_SUFFIX)]
-        if packs:
-            data = outer.read(packs[0])
-        else:
-            inner_jars = [n for n in names if n.endswith('.jar')]
-            if not inner_jars:
-                raise RuntimeError('安装包结构无法识别，含有的条目: '
-                                   + ', '.join(names[:10]))
-            with zipfile.ZipFile(io.BytesIO(outer.read(inner_jars[0]))) as iz:
-                packs = [n for n in iz.namelist()
-                         if n.endswith(CLI_PACK_SUFFIX)]
-                if packs:
-                    data = iz.read(packs[0])
-                else:
-                    # 兜底：pack 路径名随版本可能调整，CLI pack 是内层唯一的
-                    # 大体积条目（其它条目都是安装器自身的 class/资源）
-                    infos = sorted(iz.infolist(),
-                                   key=lambda i: i.file_size, reverse=True)
-                    if infos and infos[0].file_size > 1024 * 1024:
-                        data = iz.read(infos[0])
+    root = cache_root()
+    jar = os.path.join(
+        root, 'verapdf-cli-' + VERAPDF_VERSION + '.jar')
+    with cache_lock(root):
+        if os.path.exists(jar) and os.path.getsize(jar) > 1024 * 1024:
+            try:
+                verify_sha256(jar, CLI_JAR_SHA256, 'veraPDF CLI jar')
+                return jar
+            except RuntimeError:
+                pass  # 上次解包中断/被替换，重新从安装包提取
+        print('Extracting CLI jar from', installer, flush=True)
+        with zipfile.ZipFile(installer) as outer:
+            names = outer.namelist()
+            packs = [n for n in names if n.endswith(CLI_PACK_SUFFIX)]
+            if packs:
+                data = outer.read(packs[0])
+            else:
+                inner_jars = [n for n in names if n.endswith('.jar')]
+                if not inner_jars:
+                    raise RuntimeError('安装包结构无法识别，含有的条目: '
+                                       + ', '.join(names[:10]))
+                with zipfile.ZipFile(
+                        io.BytesIO(outer.read(inner_jars[0]))) as iz:
+                    packs = [n for n in iz.namelist()
+                             if n.endswith(CLI_PACK_SUFFIX)]
+                    if packs:
+                        data = iz.read(packs[0])
                     else:
-                        raise RuntimeError('安装器内未找到 CLI 包，含有的条目: '
-                                           + ', '.join(iz.namelist()[:30]))
-    # codeql[py/path-injection] 缓存目录由 VERAPDF_CLI_CACHE 或系统临时目录确定
-    with open(jar + '.part', 'wb') as f:
-        f.write(data)
-    os.replace(jar + '.part', jar)
-    print('CLI jar saved to', jar, flush=True)
+                        # 兜底：pack 路径名随版本可能调整，CLI pack 是内层唯一的
+                        # 大体积条目（其它条目都是安装器自身的 class/资源）
+                        infos = sorted(
+                            iz.infolist(),
+                            key=lambda i: i.file_size, reverse=True)
+                        if infos and infos[0].file_size > 1024 * 1024:
+                            data = iz.read(infos[0])
+                        else:
+                            raise RuntimeError(
+                                '安装器内未找到 CLI 包，含有的条目: '
+                                + ', '.join(iz.namelist()[:30]))
+        tmp = jar + '.part' + str(os.getpid())
+        with open_write(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, jar)
+        verify_sha256(jar, CLI_JAR_SHA256, 'veraPDF CLI jar')
+        print('CLI jar saved to', jar, flush=True)
     return jar
 
 

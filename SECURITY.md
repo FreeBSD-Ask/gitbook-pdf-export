@@ -36,9 +36,11 @@ https://github.com/FreeBSD-Ask/gitbook-pdf-export/security/advisories/new
 
 本工具按设计会处理文档中的全部内容，导出来源不明的文档时请注意：
 
-- 文档中的 `http/https` 图片地址会在导出时被自动下载（`urllib`，30 秒超时）；
-- 公式会交给系统 TeX 引擎（xelatex/lualatex/pdflatex）与 dvisvgm 编译。调用已限制在独立临时目录、未启用 `shell-escape`、有超时，但 TeX 本身仍有文件读写能力，建议对不可信文档用沙箱或容器运行；
-- 可用 `--no-formula` 跳过公式渲染，减少外部程序调用。
+- `SUMMARY.md` 条目与 Markdown 图片引用被限制在文档根目录内，`../` 与目录外的绝对路径会被跳过；`book-logo.png` 与 `SUMMARY.md` 本身也不接受指向目录外的符号链接；
+- 文档中的 `http/https` 图片地址会在导出时被自动下载（`urllib`，30 秒超时）。默认只允许解析到公网地址的主机、重定向目标同样校验、单张上限 20 MiB，且响应必须是受支持的图片格式；PDF 渲染阶段也会按同一策略拦截原始 HTML/CSS 中的远程引用，并关闭渲染期重定向。内网文档可设 `MDCONV_ALLOW_PRIVATE_REMOTE=1` 放行私网地址；完全禁止外部请求用 `--no-remote-images`（同时约束 PDF 渲染期 fetcher）；
+- 公式会交给系统 TeX 引擎（xelatex/lualatex/pdflatex）与 dvisvgm 编译。调用已限制在独立临时目录、未启用 `shell-escape`、有超时，并默认设置 kpathsea `openin_any=p` / `openout_any=p` 限制绝对路径与 `..`；但 TeX 本身仍是宏语言，建议对不可信文档用沙箱或容器运行；
+- 可用 `--no-formula` 跳过公式渲染、`--no-remote-images` 跳过远程图片，减少外部程序与网络调用；
+- 输出目录会被清空，`-o` 指向文档目录、其祖先目录、当前目录、用户主目录或文件系统根目录时会拒绝执行。
 
 这些属于设计行为，本身不算漏洞；但如果能以未预期的方式绕过上述限制（例如不带 `shell-escape` 仍执行命令），请按上文报告。
 
