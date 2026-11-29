@@ -34,6 +34,7 @@
 - 项目：`FreeBSD-Ask_gitbook-pdf-export`
 - 本地 secrets 扫描：`sonar analyze secrets .` → 未发现密钥（363 ms）
 - Vortex 深度分析：`sonar analyze agentic --depth DEEP` 返回 `globalError.kind=forbidden`，提示当前连接不提供 Vortex，19 个文件全部 `skipped`，因此没有新的 Sonar 深扫结果
+- **PR #49 的 `SonarCloud Code Analysis`（GitHub App 自动分析）：pass**；复审修复后质量门全部条件 OK（security rating、duplication、hotspots）
 - 软件成分分析：`sonar analyze dependency-risks` 返回 SCA 未对当前连接启用（需要管理员与符合条件的套餐）
 - 既有 issue：项目上一次扫描遗留 32 条 open/confirmed，按规则归类见第 4 节；这些行号对应旧快照，不等同于当前代码的实时结论
 
@@ -158,7 +159,9 @@
 
 ## 6. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests -v` → **84 tests OK**（1 项 FIFO 测试在 Windows 跳过；MathJax 三项实际执行）
+- 单元测试：`python -m unittest discover -s tests -v` → **91 tests OK**（3 项按平台/环境跳过：Windows 无 mkfifo、未提供本地制品路径、POSIX 大写变量确认；MathJax 三项实际执行）
+- GitHub Actions（PR #49 head `26de96a`）：Ubuntu/Windows/FreeBSD/OpenBSD/NetBSD、CodeQL、Unit tests、**SonarCloud Code Analysis 全部实际 pass**
+- Sourcery：21 条评审评论已通过 `@sourcery-ai resolve` 全部 resolve；新评审触发被 250,000 字符/7 天配额拒绝，需等到 2026-12-05
 - CLI：`python mdconv.py -h` → 正常
 - PDF/A-4：`tests/verapdf_cli.py final.pdf -f 4` → **PASS**
 - PDF/UA-1：`tests/verapdf_cli.py final-ua.pdf -f ua1` → **PASS**
@@ -175,7 +178,7 @@
 3. **原始 HTML 透传**：`escape=False` 是 GitBook 兼容性的设计选择；PDF fetcher 限制了远程与本地 `file:` 读取范围，但未做标签级白名单。
 4. **输出目录保护的范围**：只拒绝根、主目录、当前目录、文档目录及其祖先；`-o` 指向另一个无关的非空目录仍会清空，这是 CLI 的显式行为，使用前需确认。
 5. **`start.html` 从当前工作目录读取**：在不可信目录运行预编译二进制时，会使用该目录下的模板。README 已要求把模板放在可执行文件旁，但代码未强制。
-6. **Sonar 深度分析缺口**：Vortex 与 SCA 在当前 SonarCloud 组织不可用；32 条既有 issue 是旧快照，不能替代对当前分支的实时扫描。需要在符合条件的套餐下重跑 `sonar analyze agentic --depth DEEP`。
+6. **Sonar 深度分析缺口**：Vortex 与 SCA 在当前 SonarCloud 组织不可用；32 条既有 issue 是旧快照，不能替代对当前分支的实时扫描。GitHub App 的 `SonarCloud Code Analysis` 已对 PR #49 实际运行并通过质量门，但它使用内建规则集与自动分析，不等同于 Vortex 的跨文件深度分析。
 7. **依赖哈希锁定**：CI 已通过 `constraints.txt` 固定直接依赖与 PyInstaller 的精确版本，并对支持 wheel 的 runner 使用 `--only-binary :all:`；但尚未引入 `--require-hashes`，无法防御同一精确版本被上游替换。`bun.lock` 的包来自 `registry.npmmirror.com`（lockfile 带 sha512）。这些属于既有供应链债务，已在改进建议书中列为 P1。
 8. **EPUB `<picture>` 占位边界**：远程图片被替换为占位图后，`<source>` 元素仍可能保留在 `<picture>` 内；当前样本未触发 EPUBCheck 报错，复杂 `<picture>` 文档需要在 CI 中继续用 EPUBCheck 把关。
 
@@ -228,4 +231,4 @@ python tests/epubcheck_cli.py <build>/final.epub
 
 ## 10. 声明
 
-Mimosa 的 `runStatus=inconclusive` 与 `completeness=partial` 仍成立：调用图不完整，且引擎只索引 Python。semgrep 的结果受规则集与语言支持范围限制。Sonar 的 Vortex/SCA 未能在当前连接运行。因此本报告只能说明“已检查的范围内未发现更多可利用问题，且已修复确认的问题”，不能说明项目不存在其他漏洞；对不可信文档的构建仍应在沙箱中执行。
+Mimosa 的 `runStatus=inconclusive` 与 `completeness=partial` 仍成立：调用图不完整，且引擎只索引 Python。semgrep 的结果受规则集与语言支持范围限制。SonarCloud 的 Vortex/SCA 未能在当前连接运行；PR #49 的 GitHub App 自动分析质量门已实际 pass，但两者不等价。因此本报告只能说明“已检查的范围内未发现更多可利用问题，且已修复确认的问题”，不能说明项目不存在其他漏洞；对不可信文档的构建仍应在沙箱中执行。
