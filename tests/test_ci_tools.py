@@ -159,7 +159,7 @@ class DownloadLimitTest(unittest.TestCase):
             lambda *args, **kwargs: SpyFile(
                 real_open_write(*args, **kwargs)))
         dest = os.path.join(self.tmpdir, 'artifact.part')
-        with self.assertRaises(OSError):
+        with self.assertRaises(verifier_common.DownloadTooLarge):
             verifier_common.download_fixed_host(
                 'https://github.com/x', dest, {'github.com'})
         self.assertFalse(os.path.exists(dest), '超限下载残留了半成品')

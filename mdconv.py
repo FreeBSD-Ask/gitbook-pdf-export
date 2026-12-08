@@ -6,6 +6,7 @@ import shutil
 import stat
 import re
 import time
+import contextlib
 import argparse
 import hashlib
 from urllib.parse import urlparse, unquote
@@ -548,7 +549,8 @@ def render_mathjax_to_svg(latex_code, output_path):
             capture_output=True, timeout=120,
             creationflags=creation_flags
         )
-        if result.returncode != 0 or not os.path.exists(tmp_output):
+        if (result.returncode != 0 or not os.path.exists(tmp_output)
+                or os.path.getsize(tmp_output) == 0):
             message = (result.stderr or result.stdout).decode('utf-8', errors='replace')
             raise RuntimeError(f'MathJax 渲染失败: {message[:300]}')
         os.replace(tmp_output, output_path)
@@ -641,7 +643,11 @@ def render_latex_to_svg(latex_code, output_path):
                     capture_output=True, timeout=60,
                     creationflags=creation_flags
                 )
-                if not os.path.exists(tmp_output):
+                # mkstemp 预创建了空文件：必须同时确认 dvisvgm 成功且写出内容，
+                # 否则空文件会被当作渲染结果发布并写入缓存
+                if (svg_result.returncode != 0
+                        or not os.path.exists(tmp_output)
+                        or os.path.getsize(tmp_output) == 0):
                     stderr = svg_result.stderr.decode('utf-8', errors='replace')
                     raise RuntimeError(f"dvisvgm 转换失败: {stderr[:500]}")
             else:
@@ -663,7 +669,10 @@ def render_latex_to_svg(latex_code, output_path):
                     capture_output=True, timeout=60,
                     creationflags=creation_flags
                 )
-                if not os.path.exists(tmp_output):
+                # 同 xelatex 分支：空文件不能当作成功输出
+                if (svg_result.returncode != 0
+                        or not os.path.exists(tmp_output)
+                        or os.path.getsize(tmp_output) == 0):
                     stderr = svg_result.stderr.decode('utf-8', errors='replace')
                     raise RuntimeError(f"dvisvgm 转换失败: {stderr[:500]}")
 
@@ -676,28 +685,71 @@ def render_latex_to_svg(latex_code, output_path):
                 pass
 
 
+@contextlib.contextmanager
+def _cache_lock(cache_dir, timeout=30):
+    """跨进程缓存锁：清理与写入互斥，超时则调用方跳过缓存操作
+
+    O_CREAT|O_EXCL 创建锁文件；持有者崩溃遗留的锁超过 10 分钟视为过期。
+    acquired=False 时调用方应跳过缓存操作（宁可漏缓存，不删活动写入）。
+    """
+    path = os.path.join(cache_dir, '.mdconv-cache.lock')
+    deadline = time.time() + timeout
+    fd = None
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > 600:
+                    os.remove(path)
+                    continue
+            except OSError:
+                pass
+            if time.time() > deadline:
+                break
+            time.sleep(0.05)
+        except OSError:
+            break
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def _cleanup_stale_cache_temps(cache_dir, max_age=3600):
     """清理被强杀进程遗留的缓存临时文件
 
     进程在 mkstemp 与 os.replace 之间被强制终止时，finally 不会执行，
     残留的 .mdconv-cache-*.tmp 会持续占用缓存卷。按修改时间清理超过
-    max_age 秒的条目，避免删除仍在写入的文件；只在 main() 启动 worker
-    之前调用，且不缓存「已清理」状态，后续构建可以继续清理。
+    max_age 秒的条目，避免删除仍在写入的文件；与写入共用缓存锁，不会
+    删除其他进程正在写的临时文件；只在 main() 启动 worker 之前调用。
     """
-    try:
-        now = time.time()
-        for name in os.listdir(cache_dir):
-            if not (name.startswith('.mdconv-cache-')
-                    and name.endswith('.tmp')):
-                continue
-            path = os.path.join(cache_dir, name)
-            try:
-                if now - os.path.getmtime(path) > max_age:
-                    os.remove(path)
-            except OSError:
-                pass
-    except OSError:
-        pass
+    with _cache_lock(cache_dir) as acquired:
+        if not acquired:
+            return
+        try:
+            now = time.time()
+            for name in os.listdir(cache_dir):
+                if not (name.startswith('.mdconv-cache-')
+                        and name.endswith('.tmp')):
+                    continue
+                path = os.path.join(cache_dir, name)
+                try:
+                    if now - os.path.getmtime(path) > max_age:
+                        os.remove(path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
 
 def _read_cached_svg(path):
@@ -746,30 +798,34 @@ def _write_cached_svg(cached_path, source_path):
     文件描述符（Windows 上会导致临时文件无法删除）。
     """
     cache_dir = os.path.dirname(os.path.abspath(cached_path))
-    src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    src_fd = os.open(source_path, src_flags)
-    with os.fdopen(src_fd, 'rb') as src:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
-        try:
-            with os.fdopen(fd, 'wb') as dst:
-                written = 0
-                while True:
-                    chunk = src.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > REMOTE_IMAGE_MAX_BYTES:
-                        raise OSError(
-                            f'公式 SVG 超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
-                    dst.write(chunk)
-            os.replace(tmp_path, cached_path)
-        finally:
-            if os.path.lexists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+    with _cache_lock(cache_dir) as acquired:
+        if not acquired:
+            return
+        src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        src_fd = os.open(source_path, src_flags)
+        with os.fdopen(src_fd, 'rb') as src:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'wb') as dst:
+                    written = 0
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > REMOTE_IMAGE_MAX_BYTES:
+                            raise OSError(
+                                f'公式 SVG 超过 '
+                                f'{REMOTE_IMAGE_MAX_BYTES} 字节上限')
+                        dst.write(chunk)
+                os.replace(tmp_path, cached_path)
+            finally:
+                if os.path.lexists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
 
 def _write_bytes_atomic(path, data):

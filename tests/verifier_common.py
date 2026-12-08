@@ -19,6 +19,10 @@ from urllib.parse import urlparse
 MAX_VERIFY_BYTES = 128 * 1024 * 1024
 
 
+class DownloadTooLarge(RuntimeError):
+    """下载体积超过上限；调用方不应重试（避免反复下载近 128 MiB）"""
+
+
 def open_write(path, mode='w', encoding='utf-8'):
     """以最小权限写缓存文件；O_NOFOLLOW 防止预置符号链接被跟随"""
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -139,7 +143,7 @@ def download_fixed_host(url, dest, allowed_hosts, timeout=1200,
                             break
                         written += len(chunk)
                         if written > MAX_VERIFY_BYTES:
-                            raise OSError(
+                            raise DownloadTooLarge(
                                 f'下载超过 {MAX_VERIFY_BYTES} 字节上限')
                         f.write(chunk)
             except BaseException:

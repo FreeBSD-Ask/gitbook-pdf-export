@@ -52,7 +52,7 @@
 
 **证据**：`![注入](a.png "t\" onerror=\"alert(1)")` 生成 `<img … title="t" onerror="alert(1)"/>`（修复前）；修复后 EPUB 中为 `title="t&quot; onerror=&quot;alert(1)"`，`onerror` 只是属性值文本。
 
-**处置**：`src` 改走 `self.sanitize_url()`，`alt`/`title` 改用 `self.escape_attribute()`（`alt` 先 `striptags()`），图注仍保留内联强调；`process_src_match()` 对 `#` 锚点/占位引用跳过本地化，避免把 `#harmful-link` 误当文件复制。
+**处置**：`src` 改走 `self.sanitize_url()`，`alt`/`title` 改用 `self.escape_attribute()`（`alt` 先 `striptags()`），图注取纯文本（不保留内联强调）；`process_src_match()` 对 `#` 锚点/占位引用跳过本地化，避免把 `#harmful-link` 误当文件复制。
 
 ### F-03（低，已修复）日志脱敏函数遇非法端口抛出
 
@@ -187,6 +187,17 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 | S-16 | 中 | 不完整缓存写入可绕过子串断言 | 成立 | 断言缓存字节与渲染结果完全一致 |
 
 修复后本机全量测试：**103 tests OK**（5 项平台跳过）。
+
+第八轮 `@sourcery-ai review` 报告 4 条（1 中、3 低），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| X-01 | 中 | dvisvgm 失败但 `mkstemp` 已建空文件，发布空结果 | 成立（预创建文件使存在性检查失效） | 三处渲染（LaTeX xelatex/latex、MathJax）增加 `returncode` 与 `getsize>0` 校验 |
+| X-02 | 低 | 超限响应按 OSError 处理导致重试 3 次、约 384 MiB 浪费 | 成立 | 新增 `DownloadTooLarge` 异常，调用方不重试 |
+| X-03 | 低 | 清理可能删除另一进程仍在写入的临时文件 | 成立 | 新增跨进程 `_cache_lock`，清理与写入互斥，超时跳过 |
+| X-04 | 低 | 报告称图注保留内联强调 | 成立（现为纯文本） | 报告 F-02 改为“图注取纯文本” |
+
+最终本机全量测试：**105 tests OK**（5 项平台跳过）。
 
 ## 3. 复核为设计内或已覆盖的边界
 
