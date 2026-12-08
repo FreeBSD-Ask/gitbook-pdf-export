@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import re
+import time
 import argparse
 import hashlib
 from urllib.parse import urlparse, unquote
@@ -443,26 +444,52 @@ def build_pdf_url_fetcher(allowed_file_roots, allow_remote=True):
     return PdfURLFetcher(timeout=REMOTE_IMAGE_TIMEOUT, allow_redirects=False)
 
 
+class _AtomicWriteFile:
+    """写入同目录临时文件，正常关闭后原子替换目标
+
+    直接以写模式打开目标会在 Windows 上跟随预置符号链接（Windows 没有
+    O_NOFOLLOW）并截断链接目标；临时文件 + os.replace 在 POSIX 与
+    Windows 上都只替换目录项本身，不会写穿链接。写入失败时目标保持
+    原样，临时文件在 finally 中清理。
+    """
+
+    def __init__(self, path, mode, encoding):
+        self._path = path
+        target_dir = os.path.dirname(os.path.abspath(path)) or os.curdir
+        fd, self._tmp_path = tempfile.mkstemp(
+            dir=target_dir, prefix='.mdconv-write-', suffix='.tmp')
+        if 'b' in mode:
+            self._file = os.fdopen(fd, mode)
+        else:
+            self._file = os.fdopen(fd, mode, encoding=encoding)
+
+    def __enter__(self):
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._file.close()
+            if exc_type is None:
+                os.replace(self._tmp_path, self._path)
+        finally:
+            if os.path.lexists(self._tmp_path):
+                try:
+                    os.remove(self._tmp_path)
+                except OSError:
+                    pass
+
+
 def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来自 CLI，已由 _check_output_dir 校验
     """以最小权限写文件
 
-    统一经 os.open 封装：路径由调用方生成（临时目录、构建目录或 images 目录），
-    这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
+    统一经临时文件 + 原子替换封装：路径由调用方生成（临时目录、构建目录
+    或 images 目录），这里只负责权限与打开方式，避免静态扫描把路径拼接
+    一律当成穿越，同时保证不会写穿预置的符号链接。
     """
-    # Windows 没有 O_NOFOLLOW：先显式拒绝符号链接，避免 os.open 跟随
-    # 预置链接并截断其目标；POSIX 上 O_NOFOLLOW 仍原子拒绝（覆盖检查
-    # 与打开之间的替换窗口）
-    if os.path.islink(path):
-        raise OSError(f'拒绝写入符号链接: {path}')
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    # 拒绝写入预置的符号链接：构建目录与公式缓存都可能是可被他人预置的
-    # 位置，跟随链接会把内容写到目标文件（缓存投毒 → 任意文件覆盖）
-    flags |= getattr(os, 'O_NOFOLLOW', 0)
-    # 输出路径来自 CLI --output；调用方已用 _check_output_dir 拒绝危险目录。
-    fd = os.open(path, flags, 0o600)  # NOSONAR
-    if 'b' in mode:
-        return os.fdopen(fd, mode)
-    return os.fdopen(fd, mode, encoding=encoding)
+    return _AtomicWriteFile(path, mode, encoding)
 
 
 def _read_bytes(path):
@@ -640,6 +667,39 @@ def render_latex_to_svg(latex_code, output_path):
                 pass
 
 
+_STALE_CACHE_CLEANED = set()
+
+
+def _cleanup_stale_cache_temps(cache_dir, max_age=3600):
+    """清理被强杀进程遗留的缓存临时文件
+
+    进程在 mkstemp 与 os.replace 之间被强制终止时，finally 不会执行，
+    残留的 .mdconv-cache-*.tmp 会持续占用缓存卷。按修改时间清理超过
+    max_age 秒的条目，避免删除仍在写入的文件；每个进程只扫描一次。
+    """
+    try:
+        key = os.path.abspath(cache_dir)
+    except OSError:
+        return
+    if key in _STALE_CACHE_CLEANED:
+        return
+    _STALE_CACHE_CLEANED.add(key)
+    try:
+        now = time.time()
+        for name in os.listdir(cache_dir):
+            if not (name.startswith('.mdconv-cache-')
+                    and name.endswith('.tmp')):
+                continue
+            path = os.path.join(cache_dir, name)
+            try:
+                if now - os.path.getmtime(path) > max_age:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def _read_cached_svg(path):
     """读取公式缓存条目：只接受普通文件，读取量严格受限
 
@@ -649,14 +709,17 @@ def _read_cached_svg(path):
     O_NOFOLLOW，检查符号链接后仍存在极窄的替换窗口，缓存目录按本地
     信任边界处理。
     """
-    # Windows 没有 O_NOFOLLOW，需显式拒绝符号链接；realpath 比较还能
-    # 拦住被替换成链接的父路径或中间路径
+    # 拒绝「条目本身」是符号链接：realpath(path) 必须等于「解析后的
+    # 缓存目录 + 文件名」。缓存目录本身允许是符号链接（操作者可通过
+    # MDCONV_FORMULA_CACHE 指向挂载点/另一磁盘），这里只保证条目不是
+    # 指向目录外的链接；POSIX 上 O_NOFOLLOW 继续覆盖检查与打开之间的
+    # 替换窗口，Windows 的极窄窗口按本地信任边界处理。
     if os.path.islink(path):
         raise OSError(f'缓存条目是符号链接: {path}')
     parent_real = os.path.realpath(os.path.dirname(os.path.abspath(path)))
     expected = os.path.join(parent_real, os.path.basename(path))
     if os.path.realpath(path) != expected:
-        raise OSError(f'缓存条目不是直接文件: {path}')
+        raise OSError(f'缓存条目不位于预期的缓存目录: {path}')
     flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
              | getattr(os, 'O_NONBLOCK', 0))
     fd = os.open(path, flags)
@@ -760,6 +823,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         cache_dir = FORMULA_CACHE_DIR
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     os.makedirs(cache_dir, exist_ok=True)
+    _cleanup_stale_cache_temps(cache_dir)
     # 缓存文件名带格式版本：旧版 mdconv 原地写 formula_<hash>.svg，
     # 新版读写 v2_formula_<hash>.svg，部署期间两种版本并存也不会
     # 交叉读到对方写了一半的条目（升级后旧缓存失效一次，重新渲染）

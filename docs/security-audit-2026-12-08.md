@@ -137,6 +137,17 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 修复后本机全量测试：**104 tests OK**（5 项平台跳过）。
 
+第五轮 `@sourcery-ai review` 报告 4 条（2 中），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| U-01 | 中 | Windows 上 `islink` 检查与 `os.open` 之间可被换成符号链接，`O_TRUNC` 写穿目标 | 成立（纯 Python 在 Windows 无原子 no-follow open） | `_open_write` 改为同目录临时文件 + `os.replace`：POSIX/Windows 上都只替换目录项，不写穿链接 |
+| U-02 | 低 | 缓存父目录为符号链接时 `realpath` 复核放行目标目录内的普通文件 | 设计如此：缓存目录本身允许是操作者配置的符号链接；只保证条目不指向目录外 | 注释与实现说明对齐，明确只拒绝条目符号链接 |
+| U-03 | 中 | 强杀进程会遗留 `.mdconv-cache-*.tmp`，反复中断累积占满缓存卷 | 成立 | 新增 `_cleanup_stale_cache_temps()`，按修改时间清理超过 1 小时的临时文件，每进程每目录一次 |
+| U-04 | 中 | tracemalloc 测试在运行时已开启时失败/误关跟踪器 | 成立 | 保留原跟踪状态、测量前 `reset_peak()`，仅自启时 `stop()` |
+
+修复后本机全量测试：**105 tests OK**（5 项平台跳过）。
+
 第二轮 `@sourcery-ai review` 又报告 10 条（1 高、8 中、1 中于测试），复核与处置：
 
 | # | 严重度 | 评论 | 复核结论 | 处置 |
@@ -175,7 +186,7 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 ## 5. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests` → **104 tests OK**（5 项按平台跳过；审计前 91 项，新增 13 项回归测试）
+- 单元测试：`python -m unittest discover -s tests` → **105 tests OK**（5 项按平台跳过；审计前 91 项，新增 14 项回归测试）
 - CLI：`python mdconv.py -h` → 正常
 - 探针 1：`<script>`、`<svg><script>`、`javascript:` 链接、`title` 注入、单引号远程图、`<video src>` 在 PDF/EPUB/DOCX 中的处置
 - 探针 2：PDF `/Link` 注解的 `/URI javascript:` 与 `/URI file:`；非法端口 CSS `@import` 不再中断 PDF 生成

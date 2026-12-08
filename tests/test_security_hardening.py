@@ -12,6 +12,7 @@ import pathlib
 import shutil
 import stat
 import tempfile
+import time
 import unittest
 
 import mdconv
@@ -173,10 +174,13 @@ class OpenWriteSymlinkTest(unittest.TestCase):
             os.symlink(target, link)
         except (OSError, NotImplementedError):
             self.skipTest('当前平台不允许创建符号链接')
-        with self.assertRaises(OSError):
-            mdconv._open_write(link, 'w')
+        with mdconv._open_write(link, 'w', encoding='utf-8') as f:
+            f.write('NEW')
         with _fixture_open(target, encoding='utf-8') as f:
             self.assertEqual(f.read(), 'original', '符号链接目标被截断')
+        self.assertFalse(os.path.islink(link), '写入后仍是符号链接')
+        with _fixture_open(link, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'NEW')
 
 
 class RemoteImagePolicyTest(unittest.TestCase):
@@ -467,13 +471,18 @@ class FormulaCacheHardeningTest(unittest.TestCase):
             # 稀疏文件：实现若整体读入会分配 64 MiB，读取限长则应只分配约 1 MiB
             f.truncate(64 * 1024 * 1024)
         import tracemalloc
-        tracemalloc.start()
+        was_tracing = tracemalloc.is_tracing()
+        if was_tracing:
+            tracemalloc.reset_peak()
+        else:
+            tracemalloc.start()
         try:
             result = mdconv.ensure_formula_svg(
                 formula, self.images, self.cache, 'latex')
             _, peak = tracemalloc.get_traced_memory()
         finally:
-            tracemalloc.stop()
+            if not was_tracing:
+                tracemalloc.stop()
         self.assertEqual(result, name)
         self.assertLess(peak, 8 * 1024 * 1024,
                         '读取超大缓存条目时未限长（内存峰值过高）')
@@ -487,6 +496,20 @@ class FormulaCacheHardeningTest(unittest.TestCase):
         os.mkfifo(fifo)
         with self.assertRaises(OSError):
             mdconv._read_cached_svg(fifo)
+
+    def test_stale_cache_temp_files_are_cleaned(self):
+        """被强杀进程遗留的缓存临时文件应按年龄清理"""
+        stale = os.path.join(self.cache, '.mdconv-cache-old.tmp')
+        with _fixture_open(stale, 'wb') as f:
+            f.write(b'partial')
+        old = time.time() - 7200
+        os.utime(stale, (old, old))
+        mdconv._STALE_CACHE_CLEANED.clear()
+        try:
+            mdconv._cleanup_stale_cache_temps(self.cache, max_age=3600)
+        finally:
+            mdconv._STALE_CACHE_CLEANED.clear()
+        self.assertFalse(os.path.exists(stale), '过期缓存临时文件未清理')
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
     def test_fifo_cache_entry_is_replaced_without_blocking(self):
