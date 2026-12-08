@@ -77,6 +77,8 @@ _DEFAULT_FORMULA_CACHE_DIR = os.path.join(
     os.path.expanduser('~'), '.cache', 'mdconv', 'formulas')
 FORMULA_CACHE_DIR = (
     os.environ.get('MDCONV_FORMULA_CACHE') or _DEFAULT_FORMULA_CACHE_DIR)
+# 缓存条目格式版本：改动缓存内容/写入方式时递增，隔离新旧版本进程
+FORMULA_CACHE_FORMAT = 'v2'
 
 # 全局变量，会在每个子进程中重新初始化
 IMAGES_DIR = None
@@ -634,41 +636,53 @@ def render_latex_to_svg(latex_code, output_path):
 
 
 def _read_cached_svg(path):
-    """读取公式缓存条目：只接受普通文件，O_NONBLOCK 避免 FIFO 阻塞
+    """读取公式缓存条目：只接受普通文件，读取量严格受限
 
-    O_NOFOLLOW 拒绝符号链接；O_NONBLOCK 让无读端的 FIFO 立即返回而不是
-    挂起；打开后用 fstat 复核类型与体积（缩小先 stat 再 open 的竞态窗口）。
+    O_NOFOLLOW（POSIX）拒绝符号链接；O_NONBLOCK 让无读端的 FIFO 立即返回
+    而不是挂起；打开后用 fstat 复核类型，并把读取长度限制在允许值加 1
+    字节（避免先 fstat 后文件被增大时读入超限数据）。Windows 没有
+    O_NOFOLLOW，检查符号链接后仍存在极窄的替换窗口，缓存目录按本地
+    信任边界处理。
     """
-    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0))
-    # Windows 没有 O_NOFOLLOW，需显式拒绝符号链接；POSIX 上 O_NOFOLLOW
-    # 继续覆盖检查与打开之间的替换窗口
+    # Windows 没有 O_NOFOLLOW，需显式拒绝符号链接；realpath 比较还能
+    # 拦住被替换成链接的父路径或中间路径
     if os.path.islink(path):
         raise OSError(f'缓存条目是符号链接: {path}')
+    parent_real = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    expected = os.path.join(parent_real, os.path.basename(path))
+    if os.path.realpath(path) != expected:
+        raise OSError(f'缓存条目不是直接文件: {path}')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_NONBLOCK', 0))
     fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as f:
         info = os.fstat(f.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise OSError(f'缓存条目不是普通文件: {path}')
-        if info.st_size > REMOTE_IMAGE_MAX_BYTES:
+        data = f.read(REMOTE_IMAGE_MAX_BYTES + 1)
+        if len(data) > REMOTE_IMAGE_MAX_BYTES:
             raise OSError(
                 f'缓存条目超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限: {path}')
-        return f.read()
+        return data
 
 
 def _write_cached_svg(cached_path, source_path):
-    """把渲染出的 SVG 流式写入缓存：临时文件 + 原子替换
+    """把渲染出的 SVG 流式写入缓存：唯一临时文件 + 原子替换
 
-    不直接以写模式打开缓存目标：目标可能是无读端的 FIFO（open 会阻塞）
-    或符号链接（会写穿到链接目标）。先写同目录临时文件，再 os.replace
-    原子替换；并发读者只会看到旧的完整条目或新的完整条目。流式复制
-    也把内存占用限制在单个分块内。
+    tempfile.mkstemp 以 O_EXCL 创建唯一临时文件，不会打开缓存目录里
+    预置的符号链接或 FIFO（二者都会让 _open_write 跟随/阻塞）；写入
+    完成后 os.replace 原子替换缓存条目，并发读者不会看到半成品。
+    流式复制把内存占用限制在单个分块内。
     """
-    tmp_path = f'{cached_path}.tmp{os.getpid()}'
+    cache_dir = os.path.dirname(os.path.abspath(cached_path))
+    fd, tmp_path = tempfile.mkstemp(
+        dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
     try:
+        dst = os.fdopen(fd, 'wb')
+        fd = None  # 已交给文件对象
         src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
         src_fd = os.open(source_path, src_flags)
-        with os.fdopen(src_fd, 'rb') as src, _open_write(tmp_path, 'wb') as dst:
+        with os.fdopen(src_fd, 'rb') as src, dst:
             written = 0
             while True:
                 chunk = src.read(1024 * 1024)
@@ -680,6 +694,32 @@ def _write_cached_svg(cached_path, source_path):
                         f'公式 SVG 超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
                 dst.write(chunk)
         os.replace(tmp_path, cached_path)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _write_bytes_atomic(path, data):
+    """在目标目录创建唯一临时文件，写完后原子替换目标
+
+    并发写入同一个公式图片时，读者只会看到旧的或新的完整文件，
+    不会读到截断的中间状态。
+    """
+    target_dir = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(
+        dir=target_dir, prefix='.mdconv-img-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp_path, path)
     finally:
         if os.path.lexists(tmp_path):
             try:
@@ -718,13 +758,18 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         cache_dir = FORMULA_CACHE_DIR
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     os.makedirs(cache_dir, exist_ok=True)
-    cached_path = os.path.join(cache_dir, svg_name)
+    # 缓存文件名带格式版本：旧版 mdconv 原地写 formula_<hash>.svg，
+    # 新版读写 v2_formula_<hash>.svg，部署期间两种版本并存也不会
+    # 交叉读到对方写了一半的条目（升级后旧缓存失效一次，重新渲染）
+    cached_path = os.path.join(cache_dir, FORMULA_CACHE_FORMAT + '_' + svg_name)
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     # _read_cached_svg 内部用 O_NOFOLLOW/O_NONBLOCK 与 fstat 拒绝符号链接、
     # FIFO 和超限条目，避免缓存投毒或读取时挂起
     if os.path.lexists(cached_path):
         try:
-            _write_bytes(svg_path, _read_cached_svg(cached_path))
+            # 共享 images_dir 中同一公式可能被多个 worker 同时写入：
+            # 用临时文件原子替换，避免读者拿到截断的图片
+            _write_bytes_atomic(svg_path, _read_cached_svg(cached_path))
             return svg_name
         except OSError:
             pass
@@ -1135,14 +1180,16 @@ class CustomRenderer(mistune.HTMLRenderer):
         # src 属性；alt/title 同样交给 escape_attribute（其内部 unescape
         # 后 escape，实体不会被双重编码）
         safe_url = self.escape_attribute(self.sanitize_url(url))
-        alt_attr = self.escape_attribute(striptags(text))
+        # alt 是渲染后的内联 HTML，图注只取纯文本并转义：alt 里的
+        # <img onerror=...> 一类标记不会成为可执行内容
+        plain_text = self.escape_attribute(striptags(text))
         title_attr = (f' title="{self.escape_attribute(title)}"'
                       if title else '')
         self._fig_no += 1
         fig_id = re.sub(r'[^\w]+', '-', f'fig-{text}')[:60].strip('-')
         return (f'<figure id="fig-{self._fig_no}-{fig_id}" class="figure-block">'
-                f'<img src="{safe_url}" alt="{alt_attr}"{title_attr}/>'
-                f'<figcaption>图 {self._fig_no}：{text}</figcaption></figure>')
+                f'<img src="{safe_url}" alt="{plain_text}"{title_attr}/>'
+                f'<figcaption>图 {self._fig_no}：{plain_text}</figcaption></figure>')
 
     def heading(self, text, level, **attrs):
         # text 为内联渲染后的 HTML，先剥离标签再用纯文本生成锚点

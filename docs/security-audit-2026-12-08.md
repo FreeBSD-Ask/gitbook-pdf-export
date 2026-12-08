@@ -116,6 +116,23 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 修复后本机全量测试：**102 tests OK**（5 项平台跳过）。
 
+第二轮 `@sourcery-ai review` 又报告 10 条（1 高、8 中、1 中于测试），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| S-07 | 中 | 可预测的临时路径可被预置符号链接/FIFO | 成立（`_write_cached_svg` 的 `.tmp<pid>`） | 改用 `tempfile.mkstemp()`（O_EXCL 唯一文件）+ `os.replace` |
+| S-08 | 高 | `<figcaption>` 保留 alt 中的可执行标记 | 成立；虽然正文本来允许原始 HTML，但图注应只当文本 | 图注改用 `escape_attribute(striptags(text))`，新增回归测试 |
+| S-09 | 中 | Windows 上 islink 检查与 open 之间有替换窗口 | 平台限制：纯 Python 在 Windows 没有原子的 no-follow open；已加 realpath 复核 | 缩小窗口并在代码/报告记录残余；POSIX 仍由 `O_NOFOLLOW` 原子拒绝 |
+| S-10 | 中 | fstat 后文件增大可绕过 20 MiB 限制 | 成立（无界 `f.read()`） | 改为 `f.read(MAX+1)` 并拒绝超限 |
+| S-11 | 中 | 同 PID 并发写入共用临时路径 | 成立 | `mkstemp()` 每次调用生成唯一路径 |
+| S-12 | 中 | 新旧版本进程共用缓存可能读到半成品 | 成立（旧版原地写） | 缓存条目加格式版本前缀 `v2_`，与旧版路径隔离 |
+| S-13 | 中 | 缓存命中复制被中断会留下截断图片 | 成立（共享 `images_dir`） | 新增 `_write_bytes_atomic()`：临时文件 + 原子替换 |
+| S-14 | 中 | 超大缓存测试允许截断数据通过 | 成立（测试太弱） | 断言输出与完整渲染结果逐字节相等 |
+| S-15 | 中 | FIFO 测试可能放过符号链接 | 成立（`os.stat` 跟随链接） | 改用 `os.lstat` + `S_ISREG` + `islink` 断言 |
+| S-16 | 中 | 不完整缓存写入可绕过子串断言 | 成立 | 断言缓存字节与渲染结果完全一致 |
+
+修复后本机全量测试：**103 tests OK**（5 项平台跳过）。
+
 ## 3. 复核为设计内或已覆盖的边界
 
 - **SSRF**：仅 `http/https`；`getaddrinfo` 全部结果必须 `is_global`（IPv4-mapped IPv6、`169.254.169.254`、`100.64.0.0/10` 均被拒，实测）；逐跳重定向复检；20 MiB 上限；响应必须通过图片头嗅探；连接后复核实际对端 IP（配置代理时跳过）；`--no-remote-images` 同时约束 PDF fetcher；PDF fetcher 的 `file:` 仅限 `fonts/`、`highlight.css` 与构建目录，`allow_redirects=False`。DNS rebinding 的“解析—连接”窗口仍存在，属已知残余。

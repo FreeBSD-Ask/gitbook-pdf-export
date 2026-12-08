@@ -363,6 +363,13 @@ class ImageRendererEscapingTest(unittest.TestCase):
         self.assertIn('alt="A &amp; B"', html)
         self.assertNotIn('&amp;amp;', html)
 
+    def test_caption_strips_active_markup(self):
+        """图注只保留纯文本，alt 中的事件处理器不能进入 <figcaption>"""
+        html = self.renderer.image('x<img src=y onerror="alert(1)">', 'a.png')
+        self.assertNotIn('<img src=y', html)
+        self.assertNotIn('onerror="', html)
+        self.assertIn('<figcaption>图 1：x</figcaption>', html)
+
     def test_normal_image_unchanged(self):
         html = self.renderer.image('图一', 'img/a.png')
         self.assertIn('src="img/a.png"', html)
@@ -372,6 +379,8 @@ class ImageRendererEscapingTest(unittest.TestCase):
 
 class FormulaCacheHardeningTest(unittest.TestCase):
     """持久缓存命中路径拒绝符号链接与超大条目，写入也不跟随符号链接"""
+
+    RENDERED = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
 
     def setUp(self):
         self.cache = tempfile.mkdtemp(prefix='mdconv-cache-hard-')
@@ -384,7 +393,7 @@ class FormulaCacheHardeningTest(unittest.TestCase):
 
         def fake_render(formula, output_path):
             with _fixture_open(output_path, 'wb') as f:
-                f.write(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+                f.write(self.RENDERED)
 
         mdconv.render_latex_to_svg = fake_render
 
@@ -396,18 +405,22 @@ class FormulaCacheHardeningTest(unittest.TestCase):
         shutil.rmtree(self.images, ignore_errors=True)
         shutil.rmtree(self.outside, ignore_errors=True)
 
-    def _cache_name(self, formula):
+    def _svg_name(self, formula):
         digest = hashlib.sha256(formula.encode('utf-8')).hexdigest()
         return f'formula_{digest}.svg'
 
+    def _cache_name(self, formula):
+        return f'{mdconv.FORMULA_CACHE_FORMAT}_{self._svg_name(formula)}'
+
     def test_symlink_cache_entry_is_not_read_or_written_through(self):
         formula = 'x+1'
-        name = self._cache_name(formula)
+        name = self._svg_name(formula)
         secret = os.path.join(self.outside, 'secret.svg')
         with _fixture_open(secret, 'w', encoding='utf-8') as f:
             f.write('<svg>SECRET</svg>')
         try:
-            os.symlink(secret, os.path.join(self.cache, name))
+            os.symlink(secret, os.path.join(self.cache,
+                                            self._cache_name(formula)))
         except (OSError, NotImplementedError):
             self.skipTest('当前平台不允许创建符号链接')
 
@@ -424,15 +437,17 @@ class FormulaCacheHardeningTest(unittest.TestCase):
     def test_oversized_cache_entry_is_ignored(self):
         mdconv.REMOTE_IMAGE_MAX_BYTES = 16
         formula = 'y+2'
-        name = self._cache_name(formula)
-        with _fixture_open(os.path.join(self.cache, name), 'wb') as f:
+        name = self._svg_name(formula)
+        with _fixture_open(os.path.join(self.cache,
+                                        self._cache_name(formula)), 'wb') as f:
             f.write(b'<svg>' + b'x' * 64)
         result = mdconv.ensure_formula_svg(
             formula, self.images, self.cache, 'latex')
         self.assertEqual(result, name)
         with _fixture_open(os.path.join(self.images, name), 'rb') as f:
             data = f.read()
-        self.assertNotIn(b'x' * 64, data, '超限缓存条目被当作公式使用')
+        self.assertEqual(data, self.RENDERED,
+                         '超限缓存条目被截断后当作公式使用')
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
     def test_read_cached_svg_rejects_fifo_without_blocking(self):
@@ -445,18 +460,20 @@ class FormulaCacheHardeningTest(unittest.TestCase):
     def test_fifo_cache_entry_is_replaced_without_blocking(self):
         """无读端的 FIFO 不能让写回阻塞；应被原子替换为普通文件"""
         formula = 'z+3'
-        name = self._cache_name(formula)
-        fifo = os.path.join(self.cache, name)
+        svg_name = self._svg_name(formula)
+        fifo = os.path.join(self.cache, self._cache_name(formula))
         os.mkfifo(fifo)
         result = mdconv.ensure_formula_svg(
             formula, self.images, self.cache, 'latex')
-        self.assertEqual(result, name)
-        self.assertFalse(stat.S_ISFIFO(os.stat(fifo).st_mode),
-                         'FIFO 未被替换为普通文件')
+        self.assertEqual(result, svg_name)
+        info = os.lstat(fifo)
+        self.assertTrue(stat.S_ISREG(info.st_mode), 'FIFO 未被替换为普通文件')
+        self.assertFalse(os.path.islink(fifo), '缓存条目仍是符号链接')
         with _fixture_open(fifo, 'rb') as f:
-            self.assertIn(b'<svg', f.read())
+            self.assertEqual(f.read(), self.RENDERED,
+                             '缓存条目不是完整渲染结果')
         self.assertEqual(
-            [n for n in os.listdir(self.cache) if '.tmp' in n], [],
+            [n for n in os.listdir(self.cache) if n.endswith('.tmp')], [],
             '缓存目录残留临时文件')
 
 

@@ -878,7 +878,9 @@ class FormulaTest(unittest.TestCase):
             self.assertTrue([n for n in images if n.startswith('formula_') and n.endswith('.svg')],
                             '公式 SVG 未生成')
             cached = os.listdir(cache)
-            self.assertTrue([n for n in cached if n.startswith('formula_') and n.endswith('.svg')],
+            cache_prefix = f'{mdconv.FORMULA_CACHE_FORMAT}_formula_'
+            self.assertTrue([n for n in cached
+                             if n.startswith(cache_prefix) and n.endswith('.svg')],
                             '公式未写入持久缓存')
         finally:
             if orig_cache is None:
@@ -1025,7 +1027,8 @@ class MathjaxRenderTest(unittest.TestCase):
             self.assertTrue([n for n in images if n.startswith('formula_mathjax_')],
                             f'未生成 MathJax 公式: {images}')
             self.assertTrue([n for n in os.listdir(cache)
-                             if n.startswith('formula_mathjax_')],
+                             if n.startswith(
+                                 f'{mdconv.FORMULA_CACHE_FORMAT}_formula_mathjax_')],
                             'MathJax 公式未写入持久缓存')
         finally:
             shutil.rmtree(docdir, ignore_errors=True)
