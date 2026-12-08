@@ -65,6 +65,19 @@ def _fixture_open(path, mode='r', encoding=None):
     return os.fdopen(fd, mode, encoding=encoding)
 
 
+def assert_formula_svgs(testcase, directory, prefix):
+    """断言目录中的公式 SVG 非空且能按文件头识别为 SVG"""
+    names = [n for n in os.listdir(directory)
+             if n.startswith(prefix) and n.endswith('.svg')]
+    testcase.assertTrue(names, f'未找到公式 SVG: {directory}')
+    for name in names:
+        with _fixture_open(os.path.join(directory, name), 'rb') as f:
+            data = f.read()
+        testcase.assertTrue(data, f'公式 SVG 为空: {name}')
+        testcase.assertEqual(mdconv.sniff_image_media_type(data),
+                             'image/svg+xml', f'公式 SVG 无效: {name}')
+
+
 def outline_titles(pdf_path):
     """递归收集 PDF 书签标题（深度优先）"""
     reader = pypdf.PdfReader(pdf_path)
@@ -873,13 +886,12 @@ class FormulaTest(unittest.TestCase):
 
             mdconv.main(docdir, build_dir=build, make_pdf=False, make_epub=False)
 
-            # build/images 与持久缓存中都应存在公式 SVG
-            images = os.listdir(os.path.join(build, 'images'))
-            self.assertTrue([n for n in images if n.startswith('formula_') and n.endswith('.svg')],
-                            '公式 SVG 未生成')
-            cached = os.listdir(cache)
-            self.assertTrue([n for n in cached if n.startswith('formula_') and n.endswith('.svg')],
-                            '公式未写入持久缓存')
+            # build/images 与持久缓存中都要有非空、可识别的公式 SVG
+            assert_formula_svgs(self, os.path.join(build, 'images'),
+                                'formula_')
+            assert_formula_svgs(
+                self, cache,
+                f'{mdconv.FORMULA_CACHE_FORMAT}_formula_')
         finally:
             if orig_cache is None:
                 os.environ.pop('MDCONV_FORMULA_CACHE', None)
@@ -1021,12 +1033,11 @@ class MathjaxRenderTest(unittest.TestCase):
             mdconv.main(docdir, build_dir=build, make_pdf=False,
                         make_epub=False, make_docx=False,
                         formula_engine='mathjax')
-            images = os.listdir(os.path.join(build, 'images'))
-            self.assertTrue([n for n in images if n.startswith('formula_mathjax_')],
-                            f'未生成 MathJax 公式: {images}')
-            self.assertTrue([n for n in os.listdir(cache)
-                             if n.startswith('formula_mathjax_')],
-                            'MathJax 公式未写入持久缓存')
+            assert_formula_svgs(self, os.path.join(build, 'images'),
+                                'formula_mathjax_')
+            assert_formula_svgs(
+                self, cache,
+                f'{mdconv.FORMULA_CACHE_FORMAT}_formula_mathjax_')
         finally:
             shutil.rmtree(docdir, ignore_errors=True)
             shutil.rmtree(build, ignore_errors=True)

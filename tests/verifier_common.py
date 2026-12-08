@@ -11,13 +11,16 @@ import contextlib
 import hashlib
 import http.client
 import os
-import shutil
 import stat
 import time
 from urllib.parse import urlparse
 
 # 校验缓存前的体积上限；veraPDF 安装包约 33MB、EPUBCheck zip 约 32MB
 MAX_VERIFY_BYTES = 128 * 1024 * 1024
+
+
+class DownloadTooLarge(RuntimeError):
+    """下载体积超过上限；调用方不应重试（避免反复下载近 128 MiB）"""
 
 
 def open_write(path, mode='w', encoding='utf-8'):
@@ -127,8 +130,31 @@ def download_fixed_host(url, dest, allowed_hosts, timeout=1200,
                 continue
             if resp.status != 200:
                 raise OSError(f'HTTP {resp.status}')
-            with open_write(dest, 'wb') as f:
-                shutil.copyfileobj(resp, f)
+            # 边下边计数：固定 SHA-256 只能事后校验，先限制落盘体积，
+            # 避免被替换/异常的上游用无限流写满磁盘
+            created = False
+            written = 0
+            try:
+                with open_write(dest, 'wb') as f:
+                    created = True
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_VERIFY_BYTES:
+                            raise DownloadTooLarge(
+                                f'下载超过 {MAX_VERIFY_BYTES} 字节上限')
+                        f.write(chunk)
+            except BaseException:
+                # 仅当本次尝试创建/截断了目标时才删除半成品，
+                # 否则调用方原有的文件会被误删
+                if created:
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
+                raise
             return
         finally:
             conn.close()

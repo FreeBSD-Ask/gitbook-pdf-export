@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import epubcheck_cli
 import verapdf_cli
+import verifier_common
 
 
 class VerifySha256Test(unittest.TestCase):
@@ -94,6 +95,77 @@ class VerifySha256Test(unittest.TestCase):
         for path, expected in provided:
             self.assertEqual(epubcheck_cli.sha256_file(path), expected,
                              f'固定摘要与实际制品不一致: {path}')
+
+
+class DownloadLimitTest(unittest.TestCase):
+    """下载超限时删除半成品，避免缓存目录累积大文件"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='mdconv-dl-')
+        self._orig_conn = verifier_common.http.client.HTTPSConnection
+        self._orig_max = verifier_common.MAX_VERIFY_BYTES
+        self._orig_open_write = verifier_common.open_write
+
+    def tearDown(self):
+        verifier_common.http.client.HTTPSConnection = self._orig_conn
+        verifier_common.MAX_VERIFY_BYTES = self._orig_max
+        verifier_common.open_write = self._orig_open_write
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_oversized_download_removes_partial_file(self):
+        class FakeResponse:
+            status = 200
+
+            def getheader(self, name, default=None):
+                return None
+
+            def read(self, size=-1):
+                return b'x' * 1024
+
+        class FakeConnection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                pass
+
+        verifier_common.http.client.HTTPSConnection = FakeConnection
+        verifier_common.MAX_VERIFY_BYTES = 4096
+        writes = []
+        real_open_write = self._orig_open_write
+
+        class SpyFile:
+            def __init__(self, file_obj):
+                self._file = file_obj
+
+            def write(self, data):
+                result = self._file.write(data)
+                writes.append(self._file.tell())
+                return result
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self._file.close()
+
+        verifier_common.open_write = (
+            lambda *args, **kwargs: SpyFile(
+                real_open_write(*args, **kwargs)))
+        dest = os.path.join(self.tmpdir, 'artifact.part')
+        with self.assertRaises(verifier_common.DownloadTooLarge):
+            verifier_common.download_fixed_host(
+                'https://github.com/x', dest, {'github.com'})
+        self.assertFalse(os.path.exists(dest), '超限下载残留了半成品')
+        self.assertTrue(writes, '下载未写入任何数据块')
+        self.assertLessEqual(max(writes), 4096,
+                             '清理前已写入超过上限的数据块')
 
 
 if __name__ == '__main__':

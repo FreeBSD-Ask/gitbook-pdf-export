@@ -3,7 +3,10 @@
 
 import os
 import shutil
+import stat
 import re
+import time
+import contextlib
 import argparse
 import hashlib
 from urllib.parse import urlparse, unquote
@@ -16,6 +19,7 @@ from multiprocessing import Manager
 # 或仅运行 -h 的环境（例如没有 GTK 的 Windows arm64）不需要它，故延迟导入
 
 import mistune
+from mistune.util import striptags
 from pygments import highlight
 from pygments.lexers import get_lexer_by_name
 from pygments.lexers.shell import BashLexer
@@ -75,6 +79,8 @@ _DEFAULT_FORMULA_CACHE_DIR = os.path.join(
     os.path.expanduser('~'), '.cache', 'mdconv', 'formulas')
 FORMULA_CACHE_DIR = (
     os.environ.get('MDCONV_FORMULA_CACHE') or _DEFAULT_FORMULA_CACHE_DIR)
+# 缓存条目格式版本：改动缓存内容/写入方式时递增，隔离新旧版本进程
+FORMULA_CACHE_FORMAT = 'v2'
 
 # 全局变量，会在每个子进程中重新初始化
 IMAGES_DIR = None
@@ -353,13 +359,19 @@ def _redact_url(url):
     """日志中只保留协议、主机与路径，去掉 userinfo、查询串和片段"""
     try:
         parsed = urlparse(url)
-    except ValueError:
+    except (ValueError, TypeError):
         return '<invalid-url>'
     host = parsed.hostname or ''
     if not host:
         return '<invalid-url>'
-    if parsed.port:
-        host = f'{host}:{parsed.port}'
+    # 端口非法（超范围/非数字）时 parsed.port 会抛 ValueError：日志脱敏必须
+    # 是全函数（不得因输入异常而抛出），退化为不带端口的形式
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port:
+        host = f'{host}:{port}'
     return f'{parsed.scheme}://{host}{parsed.path}'
 
 
@@ -433,23 +445,58 @@ def build_pdf_url_fetcher(allowed_file_roots, allow_remote=True):
     return PdfURLFetcher(timeout=REMOTE_IMAGE_TIMEOUT, allow_redirects=False)
 
 
+class _AtomicWriteFile:
+    """写入同目录临时文件，正常关闭后原子替换目标
+
+    直接以写模式打开目标会在 Windows 上跟随预置符号链接（Windows 没有
+    O_NOFOLLOW）并截断链接目标；临时文件 + os.replace 在 POSIX 与
+    Windows 上都只替换目录项本身，不会写穿链接。写入失败时目标保持
+    原样，临时文件在 finally 中清理。
+    """
+
+    def __init__(self, path, mode, encoding):
+        self._path = path
+        target_dir = os.path.dirname(os.path.abspath(path)) or os.curdir
+        fd, self._tmp_path = tempfile.mkstemp(
+            dir=target_dir, prefix='.mdconv-write-', suffix='.tmp')
+        if 'b' in mode:
+            self._file = os.fdopen(fd, mode)
+        else:
+            self._file = os.fdopen(fd, mode, encoding=encoding)
+
+    def __enter__(self):
+        return self
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self._file.close()
+            if exc_type is None:
+                os.replace(self._tmp_path, self._path)
+        finally:
+            if os.path.lexists(self._tmp_path):
+                try:
+                    os.remove(self._tmp_path)
+                except OSError:
+                    pass
+
+
 def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来自 CLI，已由 _check_output_dir 校验
     """以最小权限写文件
 
-    统一经 os.open 封装：路径由调用方生成（临时目录、构建目录或 images 目录），
-    这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
+    统一经临时文件 + 原子替换封装：路径由调用方生成（临时目录、构建目录
+    或 images 目录），这里只负责权限与打开方式，避免静态扫描把路径拼接
+    一律当成穿越，同时保证不会写穿预置的符号链接。
     """
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    # 输出路径来自 CLI --output；调用方已用 _check_output_dir 拒绝危险目录。
-    fd = os.open(path, flags, 0o600)  # NOSONAR
-    if 'b' in mode:
-        return os.fdopen(fd, mode)
-    return os.fdopen(fd, mode, encoding=encoding)
+    return _AtomicWriteFile(path, mode, encoding)
 
 
 def _read_bytes(path):
-    """以只读方式读取整个文件（统一经 os.open 封装）"""
-    fd = os.open(path, os.O_RDONLY)
+    """以只读方式读取整个文件（统一经 os.open 封装，拒绝符号链接）"""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as f:
         return f.read()
 
@@ -490,14 +537,21 @@ def render_mathjax_to_svg(latex_code, output_path):
         raise RuntimeError(
             '未找到 MathJax 渲染器，请安装 bun 并在 tools/mathjax 执行 bun install')
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    tmp_output = f'{output_path}.tmp{os.getpid()}'
+    # 每次渲染使用唯一临时文件（mkstemp 取得不可预测的名字）：同一公式的
+    # 并发调用不会争抢相同路径；取得名字后删除预创建文件，交给渲染器写出
+    render_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_output = tempfile.mkstemp(
+        dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
+    os.close(fd)
+    os.remove(tmp_output)
     try:
         result = subprocess.run(
             ['bun', renderer, latex_code, tmp_output, 'display'],
             capture_output=True, timeout=120,
             creationflags=creation_flags
         )
-        if result.returncode != 0 or not os.path.exists(tmp_output):
+        if (result.returncode != 0 or not os.path.exists(tmp_output)
+                or os.path.getsize(tmp_output) == 0):
             message = (result.stderr or result.stdout).decode('utf-8', errors='replace')
             raise RuntimeError(f'MathJax 渲染失败: {message[:300]}')
         os.replace(tmp_output, output_path)
@@ -558,8 +612,14 @@ def render_latex_to_svg(latex_code, output_path):
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     # 公式也可能来自不可信文档，用 kpathsea paranoid 模式限制 TeX 的文件读写
     tex_env = _latex_subprocess_env()
-    # dvisvgm 先输出到临时文件，成功后原子替换，避免并发读到半成品
-    tmp_output = f'{output_path}.tmp{os.getpid()}'
+    # dvisvgm 先输出到唯一临时文件（mkstemp），成功后原子替换，避免
+    # 同一公式的并发渲染争抢同一路径或读到半成品。dvisvgm 在部分平台
+    # 拒绝覆盖已存在的输出文件（Windows error 87），故取得名字后先删除
+    render_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_output = tempfile.mkstemp(
+        dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
+    os.close(fd)
+    os.remove(tmp_output)
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             tex_path = os.path.join(tmpdir, 'formula.tex')
@@ -584,9 +644,14 @@ def render_latex_to_svg(latex_code, output_path):
                 svg_result = subprocess.run(
                     ['dvisvgm', '--no-fonts', '--exact', '-o', tmp_output, xdv_path],
                     capture_output=True, timeout=60,
+                    cwd=render_dir,
                     creationflags=creation_flags
                 )
-                if not os.path.exists(tmp_output):
+                # mkstemp 预创建了空文件：必须同时确认 dvisvgm 成功且写出内容，
+                # 否则空文件会被当作渲染结果发布并写入缓存
+                if (svg_result.returncode != 0
+                        or not os.path.exists(tmp_output)
+                        or os.path.getsize(tmp_output) == 0):
                     stderr = svg_result.stderr.decode('utf-8', errors='replace')
                     raise RuntimeError(f"dvisvgm 转换失败: {stderr[:500]}")
             else:
@@ -606,9 +671,13 @@ def render_latex_to_svg(latex_code, output_path):
                 svg_result = subprocess.run(
                     ['dvisvgm', '--no-fonts', '--exact', '-o', tmp_output, dvi_path],
                     capture_output=True, timeout=60,
+                    cwd=render_dir,
                     creationflags=creation_flags
                 )
-                if not os.path.exists(tmp_output):
+                # 同 xelatex 分支：空文件不能当作成功输出
+                if (svg_result.returncode != 0
+                        or not os.path.exists(tmp_output)
+                        or os.path.getsize(tmp_output) == 0):
                     stderr = svg_result.stderr.decode('utf-8', errors='replace')
                     raise RuntimeError(f"dvisvgm 转换失败: {stderr[:500]}")
 
@@ -617,6 +686,195 @@ def render_latex_to_svg(latex_code, output_path):
         if os.path.exists(tmp_output):
             try:
                 os.remove(tmp_output)
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def _cache_lock(cache_dir, timeout=30):
+    """跨进程缓存锁：清理与写入互斥
+
+    使用 OS 级文件锁（POSIX `flock` / Windows `msvcrt.locking`）：进程
+    退出时由内核自动释放，因此不需要过期锁检测，也不会误删仍有效的锁。
+    等待超时后 acquired=False，调用方应跳过缓存操作（宁可漏缓存，不删
+    活动写入）。锁文件本身保留，不再删除（删除锁文件会重新引入竞态）。
+    """
+    path = os.path.join(cache_dir, '.mdconv-cache.lock')
+    if os.path.islink(path):
+        yield False
+        return
+    try:
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0),
+            0o600)
+    except OSError:
+        yield False
+        return
+    acquired = False
+    deadline = time.time() + timeout
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        break
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        break
+                    time.sleep(0.05)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _cleanup_stale_cache_temps(cache_dir, max_age=3600):
+    """清理被强杀进程遗留的缓存临时文件
+
+    进程在 mkstemp 与 os.replace 之间被强制终止时，finally 不会执行，
+    残留的 .mdconv-cache-*.tmp 会持续占用缓存卷。按修改时间清理超过
+    max_age 秒的条目，避免删除仍在写入的文件；与写入共用缓存锁，不会
+    删除其他进程正在写的临时文件；只在 main() 启动 worker 之前调用。
+    """
+    with _cache_lock(cache_dir) as acquired:
+        if not acquired:
+            return
+        try:
+            now = time.time()
+            for name in os.listdir(cache_dir):
+                if not (name.startswith('.mdconv-cache-')
+                        and name.endswith('.tmp')):
+                    continue
+                path = os.path.join(cache_dir, name)
+                try:
+                    if now - os.path.getmtime(path) > max_age:
+                        os.remove(path)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def _read_cached_svg(path):
+    """读取公式缓存条目：只接受普通文件，读取量严格受限
+
+    O_NOFOLLOW（POSIX）拒绝符号链接；O_NONBLOCK 让无读端的 FIFO 立即返回
+    而不是挂起；打开后用 fstat 复核类型，并把读取长度限制在允许值加 1
+    字节（避免先 fstat 后文件被增大时读入超限数据）。Windows 没有
+    O_NOFOLLOW，检查符号链接后仍存在极窄的替换窗口，缓存目录按本地
+    信任边界处理。
+    """
+    # 拒绝「条目本身」是符号链接：realpath(path) 必须等于「解析后的
+    # 缓存目录 + 文件名」。缓存目录本身允许是符号链接（操作者可通过
+    # MDCONV_FORMULA_CACHE 指向挂载点/另一磁盘），这里只保证条目不是
+    # 指向目录外的链接；POSIX 上 O_NOFOLLOW 继续覆盖检查与打开之间的
+    # 替换窗口，Windows 的极窄窗口按本地信任边界处理。
+    if os.path.islink(path):
+        raise OSError(f'缓存条目是符号链接: {path}')
+    parent_real = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    expected = os.path.join(parent_real, os.path.basename(path))
+    if os.path.realpath(path) != expected:
+        raise OSError(f'缓存条目不位于预期的缓存目录: {path}')
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_NONBLOCK', 0))
+    fd = os.open(path, flags)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f'缓存条目不是普通文件: {path}')
+        data = f.read(REMOTE_IMAGE_MAX_BYTES + 1)
+        if len(data) > REMOTE_IMAGE_MAX_BYTES:
+            raise OSError(
+                f'缓存条目超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限: {path}')
+        return data
+
+
+def _write_cached_svg(cached_path, source_path):
+    """把渲染出的 SVG 流式写入缓存：唯一临时文件 + 原子替换
+
+    tempfile.mkstemp 以 O_EXCL 创建唯一临时文件，不会打开缓存目录里
+    预置的符号链接或 FIFO（二者都会让 _open_write 跟随/阻塞）；写入
+    完成后 os.replace 原子替换缓存条目，并发读者不会看到半成品。
+    流式复制把内存占用限制在单个分块内。
+
+    先打开源文件再创建临时文件：源文件缺失时不会留下打开的临时
+    文件描述符（Windows 上会导致临时文件无法删除）。
+    """
+    cache_dir = os.path.dirname(os.path.abspath(cached_path))
+    with _cache_lock(cache_dir) as acquired:
+        if not acquired:
+            return
+        src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        src_fd = os.open(source_path, src_flags)
+        with os.fdopen(src_fd, 'rb') as src:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
+            try:
+                with os.fdopen(fd, 'wb') as dst:
+                    written = 0
+                    while True:
+                        chunk = src.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > REMOTE_IMAGE_MAX_BYTES:
+                            raise OSError(
+                                f'公式 SVG 超过 '
+                                f'{REMOTE_IMAGE_MAX_BYTES} 字节上限')
+                        dst.write(chunk)
+                os.replace(tmp_path, cached_path)
+            finally:
+                if os.path.lexists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+
+
+def _write_bytes_atomic(path, data):
+    """在目标目录创建唯一临时文件，写完后原子替换目标
+
+    并发写入同一个公式图片时，读者只会看到旧的或新的完整文件，
+    不会读到截断的中间状态。
+    """
+    target_dir = os.path.dirname(os.path.abspath(path))
+    fd, tmp_path = tempfile.mkstemp(
+        dir=target_dir, prefix='.mdconv-img-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
             except OSError:
                 pass
 
@@ -643,7 +901,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     svg_name = f'formula_{h}.svg' if backend == 'latex' else f'formula_{backend}_{h}.svg'
     svg_path = os.path.join(images_dir, svg_name)
 
-    if os.path.exists(svg_path):
+    if os.path.isfile(svg_path) and not os.path.islink(svg_path):
         return svg_name
 
     # 命中持久缓存则直接复用
@@ -651,12 +909,18 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         cache_dir = FORMULA_CACHE_DIR
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     os.makedirs(cache_dir, exist_ok=True)
-    cached_path = os.path.join(cache_dir, svg_name)
+    # 缓存文件名带格式版本：旧版 mdconv 原地写 formula_<hash>.svg，
+    # 新版读写 v2_formula_<hash>.svg，部署期间两种版本并存也不会
+    # 交叉读到对方写了一半的条目（升级后旧缓存失效一次，重新渲染）
+    cached_path = os.path.join(cache_dir, FORMULA_CACHE_FORMAT + '_' + svg_name)
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-    if os.path.exists(cached_path):
+    # _read_cached_svg 内部用 O_NOFOLLOW/O_NONBLOCK 与 fstat 拒绝符号链接、
+    # FIFO 和超限条目，避免缓存投毒或读取时挂起
+    if os.path.lexists(cached_path):
         try:
-            # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            _write_bytes(svg_path, _read_bytes(cached_path))
+            # 共享 images_dir 中同一公式可能被多个 worker 同时写入：
+            # 用临时文件原子替换，避免读者拿到截断的图片
+            _write_bytes_atomic(svg_path, _read_cached_svg(cached_path))
             return svg_name
         except OSError:
             pass
@@ -667,8 +931,10 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         else:
             render_mathjax_to_svg(formula, svg_path)
         try:
+            # 临时文件 + 原子替换：不打开缓存目标本身（FIFO 会阻塞、
+            # 符号链接会写穿），并发读者也不会读到半成品
             # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            shutil.copy(svg_path, cached_path)
+            _write_cached_svg(cached_path, svg_path)
         except OSError:
             pass
         return svg_name
@@ -935,6 +1201,9 @@ def convert_local_paths_worker(args):
 
         # 处理 src="..." 的情况（图片）
         if original.startswith('src="'):
+            # 锚点/占位引用（如协议白名单替换后的 #harmful-link）不参与本地化
+            if html_val.startswith('#'):
+                return original
             # protocol-relative URL 开头的情况
             if html_val.startswith('//') or parsed.scheme in ('http', 'https'):
                 # --no-remote-images：文档不可信时完全不发起外部请求
@@ -1057,13 +1326,21 @@ class CustomRenderer(mistune.HTMLRenderer):
         # figcaption 取图片的 alt 文本（图 N：alt），供交叉引用与打印
         if not text or text.startswith('formula'):
             return super().image(text, url, title)
+        # url 走与 mistune 一致的协议白名单（javascript:/file: 会被替换为
+        # #harmful-link），再按属性值转义：即使 URL 中含引号也不会闭合
+        # src 属性；alt/title 同样交给 escape_attribute（其内部 unescape
+        # 后 escape，实体不会被双重编码）
+        safe_url = self.escape_attribute(self.sanitize_url(url))
+        # alt 是渲染后的内联 HTML，图注只取纯文本并转义：alt 里的
+        # <img onerror=...> 一类标记不会成为可执行内容
+        plain_text = self.escape_attribute(striptags(text))
+        title_attr = (f' title="{self.escape_attribute(title)}"'
+                      if title else '')
         self._fig_no += 1
         fig_id = re.sub(r'[^\w]+', '-', f'fig-{text}')[:60].strip('-')
-        alt_attr = text.replace('"', '&quot;')
-        title_attr = f' title="{title}"' if title else ''
         return (f'<figure id="fig-{self._fig_no}-{fig_id}" class="figure-block">'
-                f'<img src="{url}" alt="{alt_attr}"{title_attr}/>'
-                f'<figcaption>图 {self._fig_no}：{text}</figcaption></figure>')
+                f'<img src="{safe_url}" alt="{plain_text}"{title_attr}/>'
+                f'<figcaption>图 {self._fig_no}：{plain_text}</figcaption></figure>')
 
     def heading(self, text, level, **attrs):
         # text 为内联渲染后的 HTML，先剥离标签再用纯文本生成锚点
@@ -2137,6 +2414,9 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         files = [f for f in files if f != toc_rel_path]
 
     # 生成合并 HTML（使用多进程）
+    # 在启动 worker 之前清理上次被强杀进程遗留的缓存临时文件：
+    # 只在主进程、且没有任何 worker 正在写入时扫描，避免删除活动写入
+    _cleanup_stale_cache_temps(FORMULA_CACHE_DIR)
     combined_html = os.path.join(build_dir, FINAL_HTML)
     combine_markdown_to_html_parallel(docdir, files, combined_html,
                                       max_workers=max_workers,
