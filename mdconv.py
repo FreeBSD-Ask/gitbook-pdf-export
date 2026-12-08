@@ -537,12 +537,13 @@ def render_mathjax_to_svg(latex_code, output_path):
         raise RuntimeError(
             '未找到 MathJax 渲染器，请安装 bun 并在 tools/mathjax 执行 bun install')
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    # 每次渲染使用唯一临时文件（mkstemp）：同一公式的并发调用不会争抢
-    # 相同路径；渲染器覆盖空文件后由 os.replace 原子发布
+    # 每次渲染使用唯一临时文件（mkstemp 取得不可预测的名字）：同一公式的
+    # 并发调用不会争抢相同路径；取得名字后删除预创建文件，交给渲染器写出
     render_dir = os.path.dirname(os.path.abspath(output_path))
     fd, tmp_output = tempfile.mkstemp(
         dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
     os.close(fd)
+    os.remove(tmp_output)
     try:
         result = subprocess.run(
             ['bun', renderer, latex_code, tmp_output, 'display'],
@@ -612,11 +613,13 @@ def render_latex_to_svg(latex_code, output_path):
     # 公式也可能来自不可信文档，用 kpathsea paranoid 模式限制 TeX 的文件读写
     tex_env = _latex_subprocess_env()
     # dvisvgm 先输出到唯一临时文件（mkstemp），成功后原子替换，避免
-    # 同一公式的并发渲染争抢同一路径或读到半成品
+    # 同一公式的并发渲染争抢同一路径或读到半成品。dvisvgm 在部分平台
+    # 拒绝覆盖已存在的输出文件（Windows error 87），故取得名字后先删除
     render_dir = os.path.dirname(os.path.abspath(output_path))
     fd, tmp_output = tempfile.mkstemp(
         dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
     os.close(fd)
+    os.remove(tmp_output)
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             tex_path = os.path.join(tmpdir, 'formula.tex')
@@ -641,6 +644,7 @@ def render_latex_to_svg(latex_code, output_path):
                 svg_result = subprocess.run(
                     ['dvisvgm', '--no-fonts', '--exact', '-o', tmp_output, xdv_path],
                     capture_output=True, timeout=60,
+                    cwd=render_dir,
                     creationflags=creation_flags
                 )
                 # mkstemp 预创建了空文件：必须同时确认 dvisvgm 成功且写出内容，
@@ -667,6 +671,7 @@ def render_latex_to_svg(latex_code, output_path):
                 svg_result = subprocess.run(
                     ['dvisvgm', '--no-fonts', '--exact', '-o', tmp_output, dvi_path],
                     capture_output=True, timeout=60,
+                    cwd=render_dir,
                     creationflags=creation_flags
                 )
                 # 同 xelatex 分支：空文件不能当作成功输出
@@ -695,8 +700,14 @@ def _cache_lock(cache_dir, timeout=30):
     活动写入）。锁文件本身保留，不再删除（删除锁文件会重新引入竞态）。
     """
     path = os.path.join(cache_dir, '.mdconv-cache.lock')
+    if os.path.islink(path):
+        yield False
+        return
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = os.open(
+            path,
+            os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0),
+            0o600)
     except OSError:
         yield False
         return

@@ -16,6 +16,7 @@ import time
 import unittest
 
 import mdconv
+from bs4 import BeautifulSoup
 from test_mdconv import _fixture_open, make_png
 from weasyprint.urls import URLFetchingError
 
@@ -370,8 +371,10 @@ class ImageRendererEscapingTest(unittest.TestCase):
 
     def test_title_quote_cannot_break_attribute(self):
         html = self.renderer.image('图', 'a.png', 't" onerror="alert(1)')
-        # 引号被转义后 onerror 只是 title 值里的普通文本，不再构成属性
-        self.assertNotIn(' onerror="', html, '标题中的引号注入出了事件处理器')
+        # 解析 HTML：onerror 不得成为 <img> 属性（防止未加引号的变体绕过）
+        img = BeautifulSoup(html, 'html.parser').find('img')
+        self.assertIsNotNone(img)
+        self.assertIsNone(img.get('onerror'), '标题中的引号注入出了事件处理器')
         self.assertIn('&quot;', html, '标题未被属性转义')
 
     def test_harmful_image_protocol_blocked(self):
@@ -382,7 +385,9 @@ class ImageRendererEscapingTest(unittest.TestCase):
     def test_url_quote_cannot_break_attribute(self):
         """URL 自身含引号时也必须按属性值转义，不能闭合 src"""
         html = self.renderer.image('图', 'a" onerror="alert(1)')
-        self.assertNotIn(' onerror="', html, 'URL 中的引号注入出了事件处理器')
+        img = BeautifulSoup(html, 'html.parser').find('img')
+        self.assertIsNotNone(img)
+        self.assertIsNone(img.get('onerror'), 'URL 中的引号注入出了事件处理器')
         self.assertIn('&quot;', html, 'URL 未被属性转义')
 
     def test_alt_entities_are_not_double_encoded(self):
