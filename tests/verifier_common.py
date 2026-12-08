@@ -129,16 +129,24 @@ def download_fixed_host(url, dest, allowed_hosts, timeout=1200,
             # 边下边计数：固定 SHA-256 只能事后校验，先限制落盘体积，
             # 避免被替换/异常的上游用无限流写满磁盘
             written = 0
-            with open_write(dest, 'wb') as f:
-                while True:
-                    chunk = resp.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > MAX_VERIFY_BYTES:
-                        raise OSError(
-                            f'下载超过 {MAX_VERIFY_BYTES} 字节上限')
-                    f.write(chunk)
+            try:
+                with open_write(dest, 'wb') as f:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_VERIFY_BYTES:
+                            raise OSError(
+                                f'下载超过 {MAX_VERIFY_BYTES} 字节上限')
+                        f.write(chunk)
+            except BaseException:
+                # 失败（含超限）时删除半成品，避免重试/多次运行累积大文件
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+                raise
             return
         finally:
             conn.close()

@@ -10,6 +10,7 @@ import hashlib
 import os
 import pathlib
 import shutil
+import stat
 import tempfile
 import unittest
 
@@ -350,6 +351,18 @@ class ImageRendererEscapingTest(unittest.TestCase):
         self.assertNotIn('javascript:', html, '图片 URL 未走协议白名单')
         self.assertIn('#harmful-link', html)
 
+    def test_url_quote_cannot_break_attribute(self):
+        """URL 自身含引号时也必须按属性值转义，不能闭合 src"""
+        html = self.renderer.image('图', 'a" onerror="alert(1)')
+        self.assertNotIn(' onerror="', html, 'URL 中的引号注入出了事件处理器')
+        self.assertIn('&quot;', html, 'URL 未被属性转义')
+
+    def test_alt_entities_are_not_double_encoded(self):
+        """escape_attribute 内部 unescape 后 escape，实体应保持单次编码"""
+        html = self.renderer.image('A &amp; B', 'a.png')
+        self.assertIn('alt="A &amp; B"', html)
+        self.assertNotIn('&amp;amp;', html)
+
     def test_normal_image_unchanged(self):
         html = self.renderer.image('图一', 'img/a.png')
         self.assertIn('src="img/a.png"', html)
@@ -420,6 +433,31 @@ class FormulaCacheHardeningTest(unittest.TestCase):
         with _fixture_open(os.path.join(self.images, name), 'rb') as f:
             data = f.read()
         self.assertNotIn(b'x' * 64, data, '超限缓存条目被当作公式使用')
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
+    def test_read_cached_svg_rejects_fifo_without_blocking(self):
+        fifo = os.path.join(self.cache, 'fifo-read.svg')
+        os.mkfifo(fifo)
+        with self.assertRaises(OSError):
+            mdconv._read_cached_svg(fifo)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
+    def test_fifo_cache_entry_is_replaced_without_blocking(self):
+        """无读端的 FIFO 不能让写回阻塞；应被原子替换为普通文件"""
+        formula = 'z+3'
+        name = self._cache_name(formula)
+        fifo = os.path.join(self.cache, name)
+        os.mkfifo(fifo)
+        result = mdconv.ensure_formula_svg(
+            formula, self.images, self.cache, 'latex')
+        self.assertEqual(result, name)
+        self.assertFalse(stat.S_ISFIFO(os.stat(fifo).st_mode),
+                         'FIFO 未被替换为普通文件')
+        with _fixture_open(fifo, 'rb') as f:
+            self.assertIn(b'<svg', f.read())
+        self.assertEqual(
+            [n for n in os.listdir(self.cache) if '.tmp' in n], [],
+            '缓存目录残留临时文件')
 
 
 if __name__ == '__main__':

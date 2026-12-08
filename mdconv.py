@@ -633,6 +633,61 @@ def render_latex_to_svg(latex_code, output_path):
                 pass
 
 
+def _read_cached_svg(path):
+    """读取公式缓存条目：只接受普通文件，O_NONBLOCK 避免 FIFO 阻塞
+
+    O_NOFOLLOW 拒绝符号链接；O_NONBLOCK 让无读端的 FIFO 立即返回而不是
+    挂起；打开后用 fstat 复核类型与体积（缩小先 stat 再 open 的竞态窗口）。
+    """
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_NONBLOCK', 0))
+    # Windows 没有 O_NOFOLLOW，需显式拒绝符号链接；POSIX 上 O_NOFOLLOW
+    # 继续覆盖检查与打开之间的替换窗口
+    if os.path.islink(path):
+        raise OSError(f'缓存条目是符号链接: {path}')
+    fd = os.open(path, flags)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f'缓存条目不是普通文件: {path}')
+        if info.st_size > REMOTE_IMAGE_MAX_BYTES:
+            raise OSError(
+                f'缓存条目超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限: {path}')
+        return f.read()
+
+
+def _write_cached_svg(cached_path, source_path):
+    """把渲染出的 SVG 流式写入缓存：临时文件 + 原子替换
+
+    不直接以写模式打开缓存目标：目标可能是无读端的 FIFO（open 会阻塞）
+    或符号链接（会写穿到链接目标）。先写同目录临时文件，再 os.replace
+    原子替换；并发读者只会看到旧的完整条目或新的完整条目。流式复制
+    也把内存占用限制在单个分块内。
+    """
+    tmp_path = f'{cached_path}.tmp{os.getpid()}'
+    try:
+        src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+        src_fd = os.open(source_path, src_flags)
+        with os.fdopen(src_fd, 'rb') as src, _open_write(tmp_path, 'wb') as dst:
+            written = 0
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > REMOTE_IMAGE_MAX_BYTES:
+                    raise OSError(
+                        f'公式 SVG 超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
+                dst.write(chunk)
+        os.replace(tmp_path, cached_path)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
 def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     """渲染单个公式为 SVG（带持久缓存），成功返回文件名，失败返回 None
 
@@ -655,7 +710,7 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     svg_name = f'formula_{h}.svg' if backend == 'latex' else f'formula_{backend}_{h}.svg'
     svg_path = os.path.join(images_dir, svg_name)
 
-    if os.path.exists(svg_path):
+    if os.path.isfile(svg_path) and not os.path.islink(svg_path):
         return svg_name
 
     # 命中持久缓存则直接复用
@@ -665,14 +720,12 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     os.makedirs(cache_dir, exist_ok=True)
     cached_path = os.path.join(cache_dir, svg_name)
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-    # 缓存目录可能是共享目录：拒绝符号链接与非普通文件，并限制体积，
-    # 避免缓存投毒（预置符号链接读到缓存目录外的文件并嵌入导出结果）
-    if os.path.lexists(cached_path) and not os.path.islink(cached_path):
+    # _read_cached_svg 内部用 O_NOFOLLOW/O_NONBLOCK 与 fstat 拒绝符号链接、
+    # FIFO 和超限条目，避免缓存投毒或读取时挂起
+    if os.path.lexists(cached_path):
         try:
-            info = os.stat(cached_path)
-            if stat.S_ISREG(info.st_mode) and info.st_size <= REMOTE_IMAGE_MAX_BYTES:
-                _write_bytes(svg_path, _read_bytes(cached_path))
-                return svg_name
+            _write_bytes(svg_path, _read_cached_svg(cached_path))
+            return svg_name
         except OSError:
             pass
 
@@ -682,13 +735,10 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         else:
             render_mathjax_to_svg(formula, svg_path)
         try:
-            # 不用 shutil.copy：目标若是预置的符号链接，copy 会跟随链接写穿，
-            # 覆盖缓存目录外的文件。先移除链接（Windows 没有 O_NOFOLLOW），
-            # POSIX 上再叠加 _write_bytes 的 O_NOFOLLOW 兜底
+            # 临时文件 + 原子替换：不打开缓存目标本身（FIFO 会阻塞、
+            # 符号链接会写穿），并发读者也不会读到半成品
             # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            if os.path.islink(cached_path):
-                os.remove(cached_path)
-            _write_bytes(cached_path, _read_bytes(svg_path))
+            _write_cached_svg(cached_path, svg_path)
         except OSError:
             pass
         return svg_name
@@ -1081,9 +1131,10 @@ class CustomRenderer(mistune.HTMLRenderer):
         if not text or text.startswith('formula'):
             return super().image(text, url, title)
         # url 走与 mistune 一致的协议白名单（javascript:/file: 会被替换为
-        # #harmful-link），alt/title 用属性转义：避免文档作者用引号闭合
-        # 属性并注入 onerror 等事件处理器（不可信文档的 HTML 注入）
-        safe_url = self.sanitize_url(url)
+        # #harmful-link），再按属性值转义：即使 URL 中含引号也不会闭合
+        # src 属性；alt/title 同样交给 escape_attribute（其内部 unescape
+        # 后 escape，实体不会被双重编码）
+        safe_url = self.escape_attribute(self.sanitize_url(url))
         alt_attr = self.escape_attribute(striptags(text))
         title_attr = (f' title="{self.escape_attribute(title)}"'
                       if title else '')

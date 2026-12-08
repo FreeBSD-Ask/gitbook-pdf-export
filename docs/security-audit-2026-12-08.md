@@ -101,6 +101,21 @@
 
 `SECURITY.md` 已补充两条：不可信文档的原始 HTML/脚本/危险链接后果与 `--no-remote-images` 建议；公式缓存目录的本地信任边界说明。
 
+## 2.1 Sourcery 评审复核（PR #51）
+
+Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如下：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| S-01 | 高 | `sanitize_url()` 不转义引号，URL 可闭合 `src` 注入属性 | 契约问题成立；当前 mistune 3.4 会把目标中的引号百分号编码，解析层暂不可达，但渲染器不应依赖上游这一行为 | `src` 也走 `escape_attribute()`，新增回归测试 |
+| S-02 | 中 | 无读端 FIFO 缓存条目会让 `_write_bytes()` 阻塞，导出挂起 | 成立（写回路径会打开缓存目标） | 改为临时文件 + `os.replace` 原子替换；读取用 `O_NONBLOCK` + `fstat`，Windows 额外 `islink` 检查；新增 FIFO 测试 |
+| S-03 | 中 | 并行构建可能读到/留下不完整缓存 | 成立 | 同一原子替换修复：读者只会看到旧的或新的完整条目；临时文件按 PID 唯一并在异常时清理 |
+| S-04 | 中 | 巨大 SVG 在写缓存前被整体读入内存 | 成立 | `_write_cached_svg()` 按 1 MiB 分块流式复制，超过 20 MiB 立即中止 |
+| S-05 | 低 | alt 中的 HTML 实体会被双重编码 | **误报**：`escape_attribute()` 的实现是 `escape(unescape(s))`，已验证 `A &amp; B` 保持单次编码 | 不改实现，新增回归测试锁定行为 |
+| S-06 | 中 | 下载失败会在缓存目录残留半成品 | 成立 | `download_fixed_host()` 在超限/写入失败时删除半成品；用假连接新增回归测试 |
+
+修复后本机全量测试：**102 tests OK**（5 项平台跳过）。
+
 ## 3. 复核为设计内或已覆盖的边界
 
 - **SSRF**：仅 `http/https`；`getaddrinfo` 全部结果必须 `is_global`（IPv4-mapped IPv6、`169.254.169.254`、`100.64.0.0/10` 均被拒，实测）；逐跳重定向复检；20 MiB 上限；响应必须通过图片头嗅探；连接后复核实际对端 IP（配置代理时跳过）；`--no-remote-images` 同时约束 PDF fetcher；PDF fetcher 的 `file:` 仅限 `fonts/`、`highlight.css` 与构建目录，`allow_redirects=False`。DNS rebinding 的“解析—连接”窗口仍存在，属已知残余。
@@ -122,14 +137,14 @@
 
 ## 5. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests` → **97 tests OK**（3 项按平台跳过；较审计前新增 6 项回归测试）
+- 单元测试：`python -m unittest discover -s tests` → **102 tests OK**（5 项按平台跳过；审计前 91 项，新增 11 项回归测试）
 - CLI：`python mdconv.py -h` → 正常
 - 探针 1：`<script>`、`<svg><script>`、`javascript:` 链接、`title` 注入、单引号远程图、`<video src>` 在 PDF/EPUB/DOCX 中的处置
 - 探针 2：PDF `/Link` 注解的 `/URI javascript:` 与 `/URI file:`；非法端口 CSS `@import` 不再中断 PDF 生成
 - 探针 3：EPUBCheck 下载因网络中断失败（3 次重试均 `WinError 10054`），未获得官方校验结果
 - 探针 4：不可信 `<style>`/`@import` 进入 EPUB 章节；`--no-remote-images` 下 PDF 正常生成
 - 探针 5：单引号 `srcset` 的健壮性（未触发异常，保持原样）
-- 差异：`git diff --stat` → 3 个文件，+150/−15
+- 差异：`mdconv.py`、`tests/test_security_hardening.py`、`tests/test_ci_tools.py`、`tests/verifier_common.py`、`SECURITY.md` 与本报告
 
 ## 6. 声明
 

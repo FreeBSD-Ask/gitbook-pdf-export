@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import epubcheck_cli
 import verapdf_cli
+import verifier_common
 
 
 class VerifySha256Test(unittest.TestCase):
@@ -94,6 +95,51 @@ class VerifySha256Test(unittest.TestCase):
         for path, expected in provided:
             self.assertEqual(epubcheck_cli.sha256_file(path), expected,
                              f'固定摘要与实际制品不一致: {path}')
+
+
+class DownloadLimitTest(unittest.TestCase):
+    """下载超限时删除半成品，避免缓存目录累积大文件"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix='mdconv-dl-')
+        self._orig_conn = verifier_common.http.client.HTTPSConnection
+        self._orig_max = verifier_common.MAX_VERIFY_BYTES
+
+    def tearDown(self):
+        verifier_common.http.client.HTTPSConnection = self._orig_conn
+        verifier_common.MAX_VERIFY_BYTES = self._orig_max
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_oversized_download_removes_partial_file(self):
+        class FakeResponse:
+            status = 200
+
+            def getheader(self, name, default=None):
+                return None
+
+            def read(self, size=-1):
+                return b'x' * 1024
+
+        class FakeConnection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return FakeResponse()
+
+            def close(self):
+                pass
+
+        verifier_common.http.client.HTTPSConnection = FakeConnection
+        verifier_common.MAX_VERIFY_BYTES = 4096
+        dest = os.path.join(self.tmpdir, 'artifact.part')
+        with self.assertRaises(OSError):
+            verifier_common.download_fixed_host(
+                'https://github.com/x', dest, {'github.com'})
+        self.assertFalse(os.path.exists(dest), '超限下载残留了半成品')
 
 
 if __name__ == '__main__':
