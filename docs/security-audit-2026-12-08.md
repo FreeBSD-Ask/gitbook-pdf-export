@@ -66,7 +66,7 @@
 
 ### F-04（低，已修复）公式缓存命中/写入的链接与体积校验
 
-**位置**：`mdconv.py:636` `ensure_formula_svg()`；`mdconv.py:444` `_open_write()` / `_read_bytes()`。
+**位置**：`mdconv.py` 的 `ensure_formula_svg()` / `_read_cached_svg()` / `_write_cached_svg()` / `_open_write()` / `_read_bytes()`（行号随重构变化，以符号名为准）。
 
 **原因**：命中持久缓存时直接读取 `cached_path`，未判断是否为普通文件/符号链接/超限；写回缓存用 `shutil.copy()`，目标若是预置符号链接会**跟随链接写穿**（Windows 上无法用 `O_NOFOLLOW` 阻止，实测确认）。`MDCONV_FORMULA_CACHE` 可指向共享目录，属于本地信任边界。
 
@@ -157,6 +157,17 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 | V-03 | 中 | tracemalloc 已启用且已有 ≥8 MiB 存活分配时绝对峰值断言失败 | 成立 | 改为断言峰值增量（`peak - current`） |
 | V-04 | 中 | 清理测试未验证活动写入被保留 | 成立 | 增加近期临时文件，断言清理后仍存在 |
 | V-05 | 低 | 报告称 `_open_write()` 使用 `O_NOFOLLOW`，与最终实现不符 | 成立 | F-04 条目改为临时文件 + `os.replace`，`O_NOFOLLOW` 仅用于读取 |
+
+最终本机全量测试：**105 tests OK**（5 项平台跳过）。
+
+第七轮 `@sourcery-ai review` 报告 4 条（1 中、3 低），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| W-01 | 中 | 同一公式并发渲染会争抢相同的临时输出路径 | 成立（渲染临时路径原为 `路径.tmp<pid>`） | LaTeX/MathJax 渲染均改用 `tempfile.mkstemp()` 唯一临时文件，再 `os.replace` 发布 |
+| W-02 | 低 | 清理可能删除另一个进程仍在写入、但 mtime 超过 1 小时的临时文件 | 理论上成立；渲染子进程有 120 s/60 s 超时，mtime 超 1 小时只可能是进程被挂起 | 已把清理限制在 `main()` 启动 worker 之前；极端挂起场景作为残余记录 |
+| W-03 | 低 | 进程内只清理一次，后续 `main()` 不再清理新遗留文件 | 成立 | 移除 `_STALE_CACHE_CLEANED` 状态，每次 `main()` 都扫描 |
+| W-04 | 低 | 报告 F-04 的行号引用已过期 | 成立 | 改为符号名引用，不再依赖行号 |
 
 最终本机全量测试：**105 tests OK**（5 项平台跳过）。
 

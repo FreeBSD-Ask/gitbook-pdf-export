@@ -507,11 +507,7 @@ class FormulaCacheHardeningTest(unittest.TestCase):
                 f.write(b'partial')
         old = time.time() - 7200
         os.utime(stale, (old, old))
-        mdconv._STALE_CACHE_CLEANED.clear()
-        try:
-            mdconv._cleanup_stale_cache_temps(self.cache, max_age=3600)
-        finally:
-            mdconv._STALE_CACHE_CLEANED.clear()
+        mdconv._cleanup_stale_cache_temps(self.cache, max_age=3600)
         self.assertFalse(os.path.exists(stale), '过期缓存临时文件未清理')
         self.assertTrue(os.path.exists(active), '活动中的缓存临时文件被误删')
 

@@ -536,7 +536,12 @@ def render_mathjax_to_svg(latex_code, output_path):
         raise RuntimeError(
             '未找到 MathJax 渲染器，请安装 bun 并在 tools/mathjax 执行 bun install')
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-    tmp_output = f'{output_path}.tmp{os.getpid()}'
+    # 每次渲染使用唯一临时文件（mkstemp）：同一公式的并发调用不会争抢
+    # 相同路径；渲染器覆盖空文件后由 os.replace 原子发布
+    render_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_output = tempfile.mkstemp(
+        dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
+    os.close(fd)
     try:
         result = subprocess.run(
             ['bun', renderer, latex_code, tmp_output, 'display'],
@@ -604,8 +609,12 @@ def render_latex_to_svg(latex_code, output_path):
     creation_flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
     # 公式也可能来自不可信文档，用 kpathsea paranoid 模式限制 TeX 的文件读写
     tex_env = _latex_subprocess_env()
-    # dvisvgm 先输出到临时文件，成功后原子替换，避免并发读到半成品
-    tmp_output = f'{output_path}.tmp{os.getpid()}'
+    # dvisvgm 先输出到唯一临时文件（mkstemp），成功后原子替换，避免
+    # 同一公式的并发渲染争抢同一路径或读到半成品
+    render_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, tmp_output = tempfile.mkstemp(
+        dir=render_dir, prefix='.mdconv-render-', suffix='.tmp')
+    os.close(fd)
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
             tex_path = os.path.join(tmpdir, 'formula.tex')
@@ -667,23 +676,14 @@ def render_latex_to_svg(latex_code, output_path):
                 pass
 
 
-_STALE_CACHE_CLEANED = set()
-
-
 def _cleanup_stale_cache_temps(cache_dir, max_age=3600):
     """清理被强杀进程遗留的缓存临时文件
 
     进程在 mkstemp 与 os.replace 之间被强制终止时，finally 不会执行，
     残留的 .mdconv-cache-*.tmp 会持续占用缓存卷。按修改时间清理超过
-    max_age 秒的条目，避免删除仍在写入的文件；每个进程只扫描一次。
+    max_age 秒的条目，避免删除仍在写入的文件；只在 main() 启动 worker
+    之前调用，且不缓存「已清理」状态，后续构建可以继续清理。
     """
-    try:
-        key = os.path.abspath(cache_dir)
-    except OSError:
-        return
-    if key in _STALE_CACHE_CLEANED:
-        return
-    _STALE_CACHE_CLEANED.add(key)
     try:
         now = time.time()
         for name in os.listdir(cache_dir):
