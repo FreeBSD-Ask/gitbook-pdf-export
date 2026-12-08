@@ -477,6 +477,7 @@ class FormulaCacheHardeningTest(unittest.TestCase):
         else:
             tracemalloc.start()
         try:
+            current, _ = tracemalloc.get_traced_memory()
             result = mdconv.ensure_formula_svg(
                 formula, self.images, self.cache, 'latex')
             _, peak = tracemalloc.get_traced_memory()
@@ -484,8 +485,8 @@ class FormulaCacheHardeningTest(unittest.TestCase):
             if not was_tracing:
                 tracemalloc.stop()
         self.assertEqual(result, name)
-        self.assertLess(peak, 8 * 1024 * 1024,
-                        '读取超大缓存条目时未限长（内存峰值过高）')
+        self.assertLess(peak - current, 8 * 1024 * 1024,
+                        '读取超大缓存条目时未限长（内存峰值增量过高）')
         with _fixture_open(os.path.join(self.images, name), 'rb') as f:
             self.assertEqual(f.read(), self.RENDERED,
                              '超限缓存条目被当作公式使用')
@@ -498,10 +499,12 @@ class FormulaCacheHardeningTest(unittest.TestCase):
             mdconv._read_cached_svg(fifo)
 
     def test_stale_cache_temp_files_are_cleaned(self):
-        """被强杀进程遗留的缓存临时文件应按年龄清理"""
+        """只清理过期的缓存临时文件，活动写入（近期文件）必须保留"""
         stale = os.path.join(self.cache, '.mdconv-cache-old.tmp')
-        with _fixture_open(stale, 'wb') as f:
-            f.write(b'partial')
+        active = os.path.join(self.cache, '.mdconv-cache-active.tmp')
+        for path in (stale, active):
+            with _fixture_open(path, 'wb') as f:
+                f.write(b'partial')
         old = time.time() - 7200
         os.utime(stale, (old, old))
         mdconv._STALE_CACHE_CLEANED.clear()
@@ -510,6 +513,7 @@ class FormulaCacheHardeningTest(unittest.TestCase):
         finally:
             mdconv._STALE_CACHE_CLEANED.clear()
         self.assertFalse(os.path.exists(stale), '过期缓存临时文件未清理')
+        self.assertTrue(os.path.exists(active), '活动中的缓存临时文件被误删')
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
     def test_fifo_cache_entry_is_replaced_without_blocking(self):

@@ -128,9 +128,11 @@ def download_fixed_host(url, dest, allowed_hosts, timeout=1200,
                 raise OSError(f'HTTP {resp.status}')
             # 边下边计数：固定 SHA-256 只能事后校验，先限制落盘体积，
             # 避免被替换/异常的上游用无限流写满磁盘
+            created = False
             written = 0
             try:
                 with open_write(dest, 'wb') as f:
+                    created = True
                     while True:
                         chunk = resp.read(1024 * 1024)
                         if not chunk:
@@ -141,11 +143,13 @@ def download_fixed_host(url, dest, allowed_hosts, timeout=1200,
                                 f'下载超过 {MAX_VERIFY_BYTES} 字节上限')
                         f.write(chunk)
             except BaseException:
-                # 失败（含超限）时删除半成品，避免重试/多次运行累积大文件
-                try:
-                    os.remove(dest)
-                except OSError:
-                    pass
+                # 仅当本次尝试创建/截断了目标时才删除半成品，
+                # 否则调用方原有的文件会被误删
+                if created:
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
                 raise
             return
         finally:

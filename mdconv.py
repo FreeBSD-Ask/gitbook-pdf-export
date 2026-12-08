@@ -823,7 +823,6 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         cache_dir = FORMULA_CACHE_DIR
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
     os.makedirs(cache_dir, exist_ok=True)
-    _cleanup_stale_cache_temps(cache_dir)
     # 缓存文件名带格式版本：旧版 mdconv 原地写 formula_<hash>.svg，
     # 新版读写 v2_formula_<hash>.svg，部署期间两种版本并存也不会
     # 交叉读到对方写了一半的条目（升级后旧缓存失效一次，重新渲染）
@@ -2329,6 +2328,9 @@ def main(docdir: str, build_dir: str = BUILD_DIR, max_workers=None,
         files = [f for f in files if f != toc_rel_path]
 
     # 生成合并 HTML（使用多进程）
+    # 在启动 worker 之前清理上次被强杀进程遗留的缓存临时文件：
+    # 只在主进程、且没有任何 worker 正在写入时扫描，避免删除活动写入
+    _cleanup_stale_cache_temps(FORMULA_CACHE_DIR)
     combined_html = os.path.join(build_dir, FINAL_HTML)
     combine_markdown_to_html_parallel(docdir, files, combined_html,
                                       max_workers=max_workers,
