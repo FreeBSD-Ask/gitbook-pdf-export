@@ -449,6 +449,11 @@ def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来�
     统一经 os.open 封装：路径由调用方生成（临时目录、构建目录或 images 目录），
     这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
     """
+    # Windows 没有 O_NOFOLLOW：先显式拒绝符号链接，避免 os.open 跟随
+    # 预置链接并截断其目标；POSIX 上 O_NOFOLLOW 仍原子拒绝（覆盖检查
+    # 与打开之间的替换窗口）
+    if os.path.islink(path):
+        raise OSError(f'拒绝写入符号链接: {path}')
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     # 拒绝写入预置的符号链接：构建目录与公式缓存都可能是可被他人预置的
     # 位置，跟随链接会把内容写到目标文件（缓存投毒 → 任意文件覆盖）

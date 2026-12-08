@@ -129,6 +129,14 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 最终本机全量测试：**103 tests OK**（5 项平台跳过）。
 
+第四轮 `@sourcery-ai review` 报告 1 条（中），处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| R-01 | 中 | 在 Windows 上，`_open_write()` 会跟随预置符号链接并截断其目标 | 成立（`O_NOFOLLOW` 在 Windows 上为 0） | 打开前显式 `islink` 检查并失败；POSIX 保留 `O_NOFOLLOW` 兜底；新增回归测试 |
+
+修复后本机全量测试：**104 tests OK**（5 项平台跳过）。
+
 第二轮 `@sourcery-ai review` 又报告 10 条（1 高、8 中、1 中于测试），复核与处置：
 
 | # | 严重度 | 评论 | 复核结论 | 处置 |
@@ -167,7 +175,7 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 ## 5. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests` → **103 tests OK**（5 项按平台跳过；审计前 91 项，新增 12 项回归测试）
+- 单元测试：`python -m unittest discover -s tests` → **104 tests OK**（5 项按平台跳过；审计前 91 项，新增 13 项回归测试）
 - CLI：`python mdconv.py -h` → 正常
 - 探针 1：`<script>`、`<svg><script>`、`javascript:` 链接、`title` 注入、单引号远程图、`<video src>` 在 PDF/EPUB/DOCX 中的处置
 - 探针 2：PDF `/Link` 注解的 `/URI javascript:` 与 `/URI file:`；非法端口 CSS `@import` 不再中断 PDF 生成

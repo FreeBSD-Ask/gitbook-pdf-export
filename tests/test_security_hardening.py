@@ -155,6 +155,30 @@ class BuildDirSafetyTest(unittest.TestCase):
             mdconv._check_output_dir(target, self.docdir)
 
 
+class OpenWriteSymlinkTest(unittest.TestCase):
+    """_open_write 拒绝写入预置的符号链接（Windows 没有 O_NOFOLLOW）"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='mdconv-openwrite-')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_symlink_target_not_truncated(self):
+        target = os.path.join(self.tmp, 'target.txt')
+        with _fixture_open(target, 'w', encoding='utf-8') as f:
+            f.write('original')
+        link = os.path.join(self.tmp, 'link.txt')
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            self.skipTest('当前平台不允许创建符号链接')
+        with self.assertRaises(OSError):
+            mdconv._open_write(link, 'w')
+        with _fixture_open(target, encoding='utf-8') as f:
+            self.assertEqual(f.read(), 'original', '符号链接目标被截断')
+
+
 class RemoteImagePolicyTest(unittest.TestCase):
     """远程图片策略：协议/私网地址/占位图"""
 
