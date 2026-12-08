@@ -6,6 +6,7 @@
 输出目录保护，测试夹具不直接 open 拼接路径，便于静态门禁区分生产代码。
 """
 
+import hashlib
 import os
 import pathlib
 import shutil
@@ -315,6 +316,13 @@ class LogSafetyTest(unittest.TestCase):
     def test_redact_url_handles_invalid(self):
         self.assertEqual(mdconv._redact_url(''), '<invalid-url>')
 
+    def test_redact_url_invalid_port_does_not_raise(self):
+        """非法端口不得让日志脱敏函数抛出（否则错误路径会二次报错）"""
+        for url in ('http://example.com:99999/a.png',
+                    'http://example.com:abc/a.png'):
+            self.assertEqual(mdconv._redact_url(url),
+                             'http://example.com/a.png')
+
     def test_safe_log_text_removes_control_chars(self):
         text = mdconv._safe_log_text('line1\nline2\r\x1b[31mred')
         self.assertNotIn('\n', text)
@@ -323,6 +331,95 @@ class LogSafetyTest(unittest.TestCase):
 
     def test_safe_log_text_limits_length(self):
         self.assertEqual(len(mdconv._safe_log_text('x' * 1000, 10)), 10)
+
+
+class ImageRendererEscapingTest(unittest.TestCase):
+    """不可信 Markdown 的图片 URL/标题不得注入属性或危险协议"""
+
+    def setUp(self):
+        self.renderer = mdconv.CustomRenderer(escape=False)
+
+    def test_title_quote_cannot_break_attribute(self):
+        html = self.renderer.image('图', 'a.png', 't" onerror="alert(1)')
+        # 引号被转义后 onerror 只是 title 值里的普通文本，不再构成属性
+        self.assertNotIn(' onerror="', html, '标题中的引号注入出了事件处理器')
+        self.assertIn('&quot;', html, '标题未被属性转义')
+
+    def test_harmful_image_protocol_blocked(self):
+        html = self.renderer.image('图', 'javascript:alert(1)')
+        self.assertNotIn('javascript:', html, '图片 URL 未走协议白名单')
+        self.assertIn('#harmful-link', html)
+
+    def test_normal_image_unchanged(self):
+        html = self.renderer.image('图一', 'img/a.png')
+        self.assertIn('src="img/a.png"', html)
+        self.assertIn('alt="图一"', html)
+        self.assertIn('图 1：图一', html)
+
+
+class FormulaCacheHardeningTest(unittest.TestCase):
+    """持久缓存命中路径拒绝符号链接与超大条目，写入也不跟随符号链接"""
+
+    def setUp(self):
+        self.cache = tempfile.mkdtemp(prefix='mdconv-cache-hard-')
+        self.images = tempfile.mkdtemp(prefix='mdconv-cache-img-')
+        self.outside = tempfile.mkdtemp(prefix='mdconv-cache-out-')
+        self._orig_select = mdconv.select_formula_backend
+        self._orig_render = mdconv.render_latex_to_svg
+        self._orig_max = mdconv.REMOTE_IMAGE_MAX_BYTES
+        mdconv.select_formula_backend = lambda *a, **k: 'latex'
+
+        def fake_render(formula, output_path):
+            with _fixture_open(output_path, 'wb') as f:
+                f.write(b'<svg xmlns="http://www.w3.org/2000/svg"/>')
+
+        mdconv.render_latex_to_svg = fake_render
+
+    def tearDown(self):
+        mdconv.select_formula_backend = self._orig_select
+        mdconv.render_latex_to_svg = self._orig_render
+        mdconv.REMOTE_IMAGE_MAX_BYTES = self._orig_max
+        shutil.rmtree(self.cache, ignore_errors=True)
+        shutil.rmtree(self.images, ignore_errors=True)
+        shutil.rmtree(self.outside, ignore_errors=True)
+
+    def _cache_name(self, formula):
+        digest = hashlib.sha256(formula.encode('utf-8')).hexdigest()
+        return f'formula_{digest}.svg'
+
+    def test_symlink_cache_entry_is_not_read_or_written_through(self):
+        formula = 'x+1'
+        name = self._cache_name(formula)
+        secret = os.path.join(self.outside, 'secret.svg')
+        with _fixture_open(secret, 'w', encoding='utf-8') as f:
+            f.write('<svg>SECRET</svg>')
+        try:
+            os.symlink(secret, os.path.join(self.cache, name))
+        except (OSError, NotImplementedError):
+            self.skipTest('当前平台不允许创建符号链接')
+
+        result = mdconv.ensure_formula_svg(
+            formula, self.images, self.cache, 'latex')
+
+        self.assertEqual(result, name)
+        with _fixture_open(os.path.join(self.images, name), 'rb') as f:
+            self.assertNotIn(b'SECRET', f.read(), '读取了符号链接指向的文件')
+        with _fixture_open(secret, 'rb') as f:
+            self.assertEqual(f.read(), b'<svg>SECRET</svg>',
+                             '渲染结果写穿了缓存中的符号链接')
+
+    def test_oversized_cache_entry_is_ignored(self):
+        mdconv.REMOTE_IMAGE_MAX_BYTES = 16
+        formula = 'y+2'
+        name = self._cache_name(formula)
+        with _fixture_open(os.path.join(self.cache, name), 'wb') as f:
+            f.write(b'<svg>' + b'x' * 64)
+        result = mdconv.ensure_formula_svg(
+            formula, self.images, self.cache, 'latex')
+        self.assertEqual(result, name)
+        with _fixture_open(os.path.join(self.images, name), 'rb') as f:
+            data = f.read()
+        self.assertNotIn(b'x' * 64, data, '超限缓存条目被当作公式使用')
 
 
 if __name__ == '__main__':

@@ -1,0 +1,136 @@
+# 安全审计报告（2026-12-08）
+
+- 审计对象：`gitbook-pdf-export`（`main` 分支，`fd5baa8`，工作区改动见第 2 节）
+- 审计范围：按用户要求，数据库与 `*.md` 等文档类文件不作为代码审计对象；实际审计 24 个受跟踪的非 Markdown 文件（Python、HTML/CSS、JavaScript、YAML、配置、测试、字体二进制），并仅用 `SECURITY.md`、`README.md`、`AGENTS.md` 核对安全策略与代码实际行为是否一致；仓库内无数据库文件
+- 审计方式：人工通读 + 边界/负向测试 + 运行时探针；**未使用 CodeQL、semgrep、Sonar、Mimosa 等既有扫描工具**
+- 外部资料：OWASP SSRF 防护清单（协议白名单 → DNS 解析 → IP 校验 → 端口/重定向复核 → 连接后再校验），以及 mistune 3.4 与 WeasyPrint 70 的上游实现对照
+- 证据边界：静态审计 + 本机实际运行；EPUBCheck 因 GitHub 下载被网络中断而未能在本机执行，EPUB 相关结论来自对产物的直接解包检查
+
+## 1. 结论摘要
+
+| 编号 | 严重度 | 发现 | 状态 |
+|---|---|---|---|
+| F-01 | 中 | 不可信文档的原始 HTML/`<script>`/事件属性/`javascript:`、`file:` 链接原样进入 EPUB 与 PDF | **已决策（2026-12-08）：仅保留文档披露** |
+| F-02 | 低 | `CustomRenderer.image()` 绕过 mistune 的 URL 白名单与属性转义，图片标题可注入属性 | 已修复 |
+| F-03 | 低 | `_redact_url()` 遇非法端口抛出 `ValueError`，日志脱敏不是全函数 | 已修复 |
+| F-04 | 低 | 公式缓存命中路径不校验符号链接/普通文件/体积，写入会跟随预置链接 | 已修复 |
+| F-05 | 低 | CI 校验器下载无落盘体积上限，只做事后 SHA-256 校验 | 已修复 |
+| F-06 | 信息 | 任意 `src="..."`（含 `<video>`/`<audio>`/`<iframe>`）被当作图片下载并替换为占位图 | 未修复 |
+| F-07 | 信息 | `fonts/` 缺少 SIL OFL 1.1 授权文本（README 已声明授权） | 未修复 |
+| F-08 | 信息 | `SECURITY.md` 未披露 EPUB 脚本与 PDF `javascript:`/`file:` 链接后果 | 已更新 |
+
+上一轮（2026-11-28）报告的 SSRF、路径收敛、TeX paranoid、输出目录保护、哈希固定与 CI 加固均复核有效，未回退。
+
+## 2. 逐条说明
+
+### F-01（中，未修复）原始 HTML 与危险链接透传
+
+**位置**：`mdconv.py` `CustomRenderer`（`escape=False`）、`process_single_markdown_file()`、`generate_epub_with_ebooklib()`、`build_pdf_url_fetcher()`。
+
+**证据**（本机探针，源码原样进入产物）：
+
+- `EPUB/chap_1.xhtml` 保留 `<script>alert('epub-xss')</script>` 与内联 `<svg><script>…</script></svg>`；
+- `EPUB/chap_1.xhtml` 保留 `<a href="javascript:alert(1)">`；
+- 不可信文档的 `<style>`（含 `@import url(https://…)`）原样进入 EPUB 章节；`strip_epub_css()` 只处理 `start.html` 的样式，不处理章节内样式；
+- PDF 的 `/Link` 注解出现 `/URI javascript:alert(1)` 与 `/URI file:///C:/Windows/win.ini`（WeasyPrint 不为链接 URI 做协议过滤）。
+
+**影响**：脚本化 EPUB 阅读器中的存储型 XSS；PDF 阅读器点击 `javascript:` URI 可能执行脚本（取决于阅读器）、点击 `file:` URI 可能打开本地文件。这是 `escape=False`（GitBook 兼容）的直接后果，上一轮已列为残余风险，但未披露 EPUB/PDF 链接层面的具体后果，也没有开关。
+
+**建议（三选一，需产品决策）**：
+
+1. 维持现状，仅更新文档（本次已补 `SECURITY.md`）——适合只处理可信文档的用法；
+2. 新增 `--sanitize-html` 白名单开关（推荐用于不可信文档）：剥离 `script`、`on*` 事件属性、`javascript:`/`file:` URI、章节内 `<style>`，默认关闭以保持兼容；
+3. 默认启用白名单——最安全，但会改变现有 GitBook 文档的渲染结果。
+
+**决策记录（2026-12-08）**：用户选择“仅保留文档披露”。代码不做标签级过滤；`SECURITY.md` 已补充原始 HTML/脚本/危险链接后果与公式缓存信任边界说明，残余风险见第 4 节第 3 条。后续如需清洗能力，按方案 2 单独实现并配回归测试。
+
+### F-02（低，已修复）图片属性注入
+
+**位置**：`mdconv.py:1077` `CustomRenderer.image()`。
+
+**原因**：覆盖上游 `HTMLRenderer.image()` 时直接拼接 `src="{url}"`、`alt="{text}"`、`title="{title}"`，绕过了 mistune 3.4 的 `sanitize_url()`（协议白名单，`javascript:`/`file:` → `#harmful-link`）与 `escape_attribute()`。
+
+**证据**：`![注入](a.png "t\" onerror=\"alert(1)")` 生成 `<img … title="t" onerror="alert(1)"/>`（修复前）；修复后 EPUB 中为 `title="t&quot; onerror=&quot;alert(1)"`，`onerror` 只是属性值文本。
+
+**处置**：`src` 改走 `self.sanitize_url()`，`alt`/`title` 改用 `self.escape_attribute()`（`alt` 先 `striptags()`），图注仍保留内联强调；`process_src_match()` 对 `#` 锚点/占位引用跳过本地化，避免把 `#harmful-link` 误当文件复制。
+
+### F-03（低，已修复）日志脱敏函数遇非法端口抛出
+
+**位置**：`mdconv.py:354` `_redact_url()`。
+
+**原因**：`urlparse()` 本身成功，但 `parsed.port` 对 `:99999`、`:abc` 抛 `ValueError`，该访问不在 try 内。
+
+**证据**：`_redact_url('http://example.com:99999/a.png')` 抛 `ValueError`；`validate_remote_image_url()` 返回 `None` 后，`download_remote_image()` 的错误分支调用 `_redact_url()` 再次抛出，被宽泛的 `except` 吞掉后消息退化为 `Download failed <invalid-url>: Port out of range`；PDF fetcher 中该异常把预期的 `URLFetchingError` 变成 WeasyPrint 仅记录并跳过的 `ValueError`。
+
+**处置**：端口访问单独 try，失败时退化为不带端口的形式；`urlparse` 的异常捕获扩展为 `(ValueError, TypeError)`。回归测试覆盖两种非法端口。
+
+### F-04（低，已修复）公式缓存命中/写入的链接与体积校验
+
+**位置**：`mdconv.py:636` `ensure_formula_svg()`；`mdconv.py:444` `_open_write()` / `_read_bytes()`。
+
+**原因**：命中持久缓存时直接读取 `cached_path`，未判断是否为普通文件/符号链接/超限；写回缓存用 `shutil.copy()`，目标若是预置符号链接会**跟随链接写穿**（Windows 上无法用 `O_NOFOLLOW` 阻止，实测确认）。`MDCONV_FORMULA_CACHE` 可指向共享目录，属于本地信任边界。
+
+**处置**：
+
+- 命中前要求 `lexists` 且非符号链接、`S_ISREG`、体积不超过 20 MiB；
+- 写回前若目标为符号链接先 `os.remove()`，再叠加 `_write_bytes()` 的 `O_NOFOLLOW`（POSIX）；
+- `_open_write()` / `_read_bytes()` 统一加 `O_NOFOLLOW`；
+- 回归测试验证“不读链接目标、不写穿链接、超限条目被忽略”。
+
+### F-05（低，已修复）CI 校验器下载体积
+
+**位置**：`tests/verifier_common.py:101` `download_fixed_host()`。
+
+**原因**：`shutil.copyfileobj()` 无上限，`MAX_VERIFY_BYTES`（128 MiB）只在下载完成后的 `sha256_file()` 生效。主机固定为 HTTPS 且 SHA-256 固定，风险低，但异常上游可在校验前写满磁盘。
+
+**处置**：边下边计数，超过上限立即中止；删除不再使用的 `shutil` 导入。
+
+### F-06（信息，未修复）非图片 `src` 被当作图片下载
+
+**位置**：`mdconv.py:947` `process_src_match()`（`src="..."` 正则对任意标签生效）。
+
+**证据**：`<video src="https://example.com/v.mp4">` 触发一次图片下载尝试（404），随后被替换为 1×1 占位图。
+
+**影响**：抓取策略仍然生效，不构成安全边界突破；属于语义错误与多余网络请求。建议只处理 `<img>`/`<picture>`/`<source>` 等标签，或先按标签名过滤。
+
+### F-07（信息，未修复）字体授权文本
+
+`fonts/LXGWWenKaiGBScreen.ttf`、`fonts/LXGWWenKaiMonoGBScreen.ttf` 为霞鹜文楷 GB 屏幕版（SIL OFL 1.1）。README 已声明授权，但仓库未附 `OFL.txt`；OFL 再分发要求随附授权文本。属许可证合规问题，不影响代码安全。
+
+### F-08（信息，已更新）安全文档
+
+`SECURITY.md` 已补充两条：不可信文档的原始 HTML/脚本/危险链接后果与 `--no-remote-images` 建议；公式缓存目录的本地信任边界说明。
+
+## 3. 复核为设计内或已覆盖的边界
+
+- **SSRF**：仅 `http/https`；`getaddrinfo` 全部结果必须 `is_global`（IPv4-mapped IPv6、`169.254.169.254`、`100.64.0.0/10` 均被拒，实测）；逐跳重定向复检；20 MiB 上限；响应必须通过图片头嗅探；连接后复核实际对端 IP（配置代理时跳过）；`--no-remote-images` 同时约束 PDF fetcher；PDF fetcher 的 `file:` 仅限 `fonts/`、`highlight.css` 与构建目录，`allow_redirects=False`。DNS rebinding 的“解析—连接”窗口仍存在，属已知残余。
+- **路径收敛**：`resolve_within()` / `resolve_image_within()` / `local_image_path()` 对 `..`、绝对路径、跨盘符、Windows ADS 形式、符号链接均拒绝（实测 `D:evil.txt`、`C:\Windows\win.ini`、`foo:bar.png` 边界）。
+- **TeX**：`cwd=临时目录` + 相对 `formula.tex`；`openin_any=p` / `openout_any=p`（POSIX 只认小写变量，已处理）；未启用 `shell-escape`；120 秒超时。MiKTeX 可能忽略 kpathsea 变量，仍是残余。
+- **输出目录**：`_check_output_dir()` 拒绝文件系统根、主目录及其父目录、当前目录及其父目录、与 `docdir` 双向重叠；`main()` 与 `prepare_build_dir()` 双调用。
+- **哈希与缓存**：公式/图片/uid 使用 SHA-256（EPUB `dc:identifier` 保留 MD5 + `usedforsecurity=False`）；veraPDF/EPUBCheck 安装包与 jar 双重固定 SHA-256；`bun.lock` 每个包带 sha512 完整性；`constraints.txt` 精确固定，CI 使用 `--only-binary :all:`、`--ignore-scripts`。
+- **CI**：workflow 顶层 `contents: read`；release job 校验 tag 名、`git rev-parse` 与 `GITHUB_SHA` 一致、等待所有构建成功且产物数 ≥ 5；`actions` 全部按 commit SHA 锁定；OpenBSD/NetBSD 明确为非阻断参考平台。
+- **其他**：`_safe_log_text()` 去控制字符/限长；警告注释 `html_escape()`；`sanitize_svg_ids()`；EPUB 媒体类型嗅探；`strip_epub_css()` 只作用于仓库内 `start.html`（ReDoS 不成立）。
+
+## 4. 残余风险
+
+1. **DNS rebinding TOCTOU**：先解析校验、后连接；已用连接后对端 IP 复核缩小窗口，但要更强保证需沙箱/网络命名空间。
+2. **TeX 是宏语言**：`openin_any=p` 依赖 kpathsea 生效；对不可信文档仍建议 `--no-formula` 或容器隔离。
+3. **原始 HTML 透传（F-01）**：未做标签白名单；EPUB 脚本与 PDF `javascript:`/`file:` 链接是设计权衡的直接后果。
+4. **`start.html` 从当前工作目录读取**：在不可信目录运行预编译二进制会加载该目录的模板；README 要求放在可执行文件旁，代码未强制。
+5. **依赖哈希锁定**：CI 已精确固定版本，但未启用 `--require-hashes`，无法防御同一版本被上游替换。
+6. **共享缓存目录**：公式缓存已拒绝符号链接/超限条目，但缓存目录本身若被他人可写，仍可造成内容替换（此次只堵住链接与体积两类）。
+
+## 5. 验证记录
+
+- 单元测试：`python -m unittest discover -s tests` → **97 tests OK**（3 项按平台跳过；较审计前新增 6 项回归测试）
+- CLI：`python mdconv.py -h` → 正常
+- 探针 1：`<script>`、`<svg><script>`、`javascript:` 链接、`title` 注入、单引号远程图、`<video src>` 在 PDF/EPUB/DOCX 中的处置
+- 探针 2：PDF `/Link` 注解的 `/URI javascript:` 与 `/URI file:`；非法端口 CSS `@import` 不再中断 PDF 生成
+- 探针 3：EPUBCheck 下载因网络中断失败（3 次重试均 `WinError 10054`），未获得官方校验结果
+- 探针 4：不可信 `<style>`/`@import` 进入 EPUB 章节；`--no-remote-images` 下 PDF 正常生成
+- 探针 5：单引号 `srcset` 的健壮性（未触发异常，保持原样）
+- 差异：`git diff --stat` → 3 个文件，+150/−15
+
+## 6. 声明
+
+本报告是人工静态审计与有限运行时证据的汇总，不构成“项目完全安全”的保证。按用户要求未使用 CodeQL/semgrep/Sonar/Mimosa，因此没有跨文件数据流分析结果可与本报告交叉验证；EPUBCheck 未能在本机跑通，EPUB 结构合规性仍以 CI 的 `tests.yml` 为准。对不可信文档的构建仍建议在沙箱中执行，并优先使用 `--no-remote-images` 与 `--no-formula`。

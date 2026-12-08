@@ -3,6 +3,7 @@
 
 import os
 import shutil
+import stat
 import re
 import argparse
 import hashlib
@@ -16,6 +17,7 @@ from multiprocessing import Manager
 # 或仅运行 -h 的环境（例如没有 GTK 的 Windows arm64）不需要它，故延迟导入
 
 import mistune
+from mistune.util import striptags
 from pygments import highlight
 from pygments.lexers import get_lexer_by_name
 from pygments.lexers.shell import BashLexer
@@ -353,13 +355,19 @@ def _redact_url(url):
     """日志中只保留协议、主机与路径，去掉 userinfo、查询串和片段"""
     try:
         parsed = urlparse(url)
-    except ValueError:
+    except (ValueError, TypeError):
         return '<invalid-url>'
     host = parsed.hostname or ''
     if not host:
         return '<invalid-url>'
-    if parsed.port:
-        host = f'{host}:{parsed.port}'
+    # 端口非法（超范围/非数字）时 parsed.port 会抛 ValueError：日志脱敏必须
+    # 是全函数（不得因输入异常而抛出），退化为不带端口的形式
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port:
+        host = f'{host}:{port}'
     return f'{parsed.scheme}://{host}{parsed.path}'
 
 
@@ -440,6 +448,9 @@ def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来�
     这里只负责权限与打开方式，避免静态扫描把路径拼接一律当成穿越。
     """
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    # 拒绝写入预置的符号链接：构建目录与公式缓存都可能是可被他人预置的
+    # 位置，跟随链接会把内容写到目标文件（缓存投毒 → 任意文件覆盖）
+    flags |= getattr(os, 'O_NOFOLLOW', 0)
     # 输出路径来自 CLI --output；调用方已用 _check_output_dir 拒绝危险目录。
     fd = os.open(path, flags, 0o600)  # NOSONAR
     if 'b' in mode:
@@ -448,8 +459,9 @@ def _open_write(path, mode='w', encoding='utf-8'):  # NOSONAR: 输出路径来�
 
 
 def _read_bytes(path):
-    """以只读方式读取整个文件（统一经 os.open 封装）"""
-    fd = os.open(path, os.O_RDONLY)
+    """以只读方式读取整个文件（统一经 os.open 封装，拒绝符号链接）"""
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(path, flags)
     with os.fdopen(fd, 'rb') as f:
         return f.read()
 
@@ -653,11 +665,14 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
     os.makedirs(cache_dir, exist_ok=True)
     cached_path = os.path.join(cache_dir, svg_name)
     # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-    if os.path.exists(cached_path):
+    # 缓存目录可能是共享目录：拒绝符号链接与非普通文件，并限制体积，
+    # 避免缓存投毒（预置符号链接读到缓存目录外的文件并嵌入导出结果）
+    if os.path.lexists(cached_path) and not os.path.islink(cached_path):
         try:
-            # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            _write_bytes(svg_path, _read_bytes(cached_path))
-            return svg_name
+            info = os.stat(cached_path)
+            if stat.S_ISREG(info.st_mode) and info.st_size <= REMOTE_IMAGE_MAX_BYTES:
+                _write_bytes(svg_path, _read_bytes(cached_path))
+                return svg_name
         except OSError:
             pass
 
@@ -667,8 +682,13 @@ def ensure_formula_svg(formula, images_dir, cache_dir=None, engine_policy=None):
         else:
             render_mathjax_to_svg(formula, svg_path)
         try:
+            # 不用 shutil.copy：目标若是预置的符号链接，copy 会跟随链接写穿，
+            # 覆盖缓存目录外的文件。先移除链接（Windows 没有 O_NOFOLLOW），
+            # POSIX 上再叠加 _write_bytes 的 O_NOFOLLOW 兜底
             # codeql[py/path-injection] 缓存目录由 MDCONV_FORMULA_CACHE 或默认值确定
-            shutil.copy(svg_path, cached_path)
+            if os.path.islink(cached_path):
+                os.remove(cached_path)
+            _write_bytes(cached_path, _read_bytes(svg_path))
         except OSError:
             pass
         return svg_name
@@ -935,6 +955,9 @@ def convert_local_paths_worker(args):
 
         # 处理 src="..." 的情况（图片）
         if original.startswith('src="'):
+            # 锚点/占位引用（如协议白名单替换后的 #harmful-link）不参与本地化
+            if html_val.startswith('#'):
+                return original
             # protocol-relative URL 开头的情况
             if html_val.startswith('//') or parsed.scheme in ('http', 'https'):
                 # --no-remote-images：文档不可信时完全不发起外部请求
@@ -1057,12 +1080,17 @@ class CustomRenderer(mistune.HTMLRenderer):
         # figcaption 取图片的 alt 文本（图 N：alt），供交叉引用与打印
         if not text or text.startswith('formula'):
             return super().image(text, url, title)
+        # url 走与 mistune 一致的协议白名单（javascript:/file: 会被替换为
+        # #harmful-link），alt/title 用属性转义：避免文档作者用引号闭合
+        # 属性并注入 onerror 等事件处理器（不可信文档的 HTML 注入）
+        safe_url = self.sanitize_url(url)
+        alt_attr = self.escape_attribute(striptags(text))
+        title_attr = (f' title="{self.escape_attribute(title)}"'
+                      if title else '')
         self._fig_no += 1
         fig_id = re.sub(r'[^\w]+', '-', f'fig-{text}')[:60].strip('-')
-        alt_attr = text.replace('"', '&quot;')
-        title_attr = f' title="{title}"' if title else ''
         return (f'<figure id="fig-{self._fig_no}-{fig_id}" class="figure-block">'
-                f'<img src="{url}" alt="{alt_attr}"{title_attr}/>'
+                f'<img src="{safe_url}" alt="{alt_attr}"{title_attr}/>'
                 f'<figcaption>图 {self._fig_no}：{text}</figcaption></figure>')
 
     def heading(self, text, level, **attrs):
