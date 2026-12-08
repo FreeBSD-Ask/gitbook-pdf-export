@@ -687,42 +687,61 @@ def render_latex_to_svg(latex_code, output_path):
 
 @contextlib.contextmanager
 def _cache_lock(cache_dir, timeout=30):
-    """跨进程缓存锁：清理与写入互斥，超时则调用方跳过缓存操作
+    """跨进程缓存锁：清理与写入互斥
 
-    O_CREAT|O_EXCL 创建锁文件；持有者崩溃遗留的锁超过 10 分钟视为过期。
-    acquired=False 时调用方应跳过缓存操作（宁可漏缓存，不删活动写入）。
+    使用 OS 级文件锁（POSIX `flock` / Windows `msvcrt.locking`）：进程
+    退出时由内核自动释放，因此不需要过期锁检测，也不会误删仍有效的锁。
+    等待超时后 acquired=False，调用方应跳过缓存操作（宁可漏缓存，不删
+    活动写入）。锁文件本身保留，不再删除（删除锁文件会重新引入竞态）。
     """
     path = os.path.join(cache_dir, '.mdconv-cache.lock')
-    deadline = time.time() + timeout
-    fd = None
-    while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            break
-        except FileExistsError:
-            try:
-                if time.time() - os.path.getmtime(path) > 600:
-                    os.remove(path)
-                    continue
-            except OSError:
-                pass
-            if time.time() > deadline:
-                break
-            time.sleep(0.05)
-        except OSError:
-            break
     try:
-        yield fd is not None
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield False
+        return
+    acquired = False
+    deadline = time.time() + timeout
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        break
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.time() > deadline:
+                        break
+                    time.sleep(0.05)
+        yield acquired
     finally:
-        if fd is not None:
+        if acquired:
             try:
-                os.close(fd)
+                if os.name == 'nt':
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
                 pass
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _cleanup_stale_cache_temps(cache_dir, max_age=3600):

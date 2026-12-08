@@ -199,6 +199,14 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 最终本机全量测试：**105 tests OK**（5 项平台跳过）。
 
+第九轮 `@sourcery-ai review` 报告 1 条（中），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| Y-01 | 中 | 过期锁（mtime > 10 分钟）会被误删，导致清理与活动写入重叠 | 成立（基于 mtime 的过期锁不可靠） | `_cache_lock` 改用 OS 级文件锁（POSIX `flock` / Windows `msvcrt.locking`），进程退出由内核释放，不再做过期锁删除 |
+
+最终本机全量测试：**105 tests OK**（5 项平台跳过）。
+
 ## 3. 复核为设计内或已覆盖的边界
 
 - **SSRF**：仅 `http/https`；`getaddrinfo` 全部结果必须 `is_global`（IPv4-mapped IPv6、`169.254.169.254`、`100.64.0.0/10` 均被拒，实测）；逐跳重定向复检；20 MiB 上限；响应必须通过图片头嗅探；连接后复核实际对端 IP（配置代理时跳过）；`--no-remote-images` 同时约束 PDF fetcher；PDF fetcher 的 `file:` 仅限 `fonts/`、`highlight.css` 与构建目录，`allow_redirects=False`。DNS rebinding 的“解析—连接”窗口仍存在，属已知残余。
