@@ -673,38 +673,35 @@ def _write_cached_svg(cached_path, source_path):
     预置的符号链接或 FIFO（二者都会让 _open_write 跟随/阻塞）；写入
     完成后 os.replace 原子替换缓存条目，并发读者不会看到半成品。
     流式复制把内存占用限制在单个分块内。
+
+    先打开源文件再创建临时文件：源文件缺失时不会留下打开的临时
+    文件描述符（Windows 上会导致临时文件无法删除）。
     """
     cache_dir = os.path.dirname(os.path.abspath(cached_path))
-    fd, tmp_path = tempfile.mkstemp(
-        dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
-    try:
-        dst = os.fdopen(fd, 'wb')
-        fd = None  # 已交给文件对象
-        src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-        src_fd = os.open(source_path, src_flags)
-        with os.fdopen(src_fd, 'rb') as src, dst:
-            written = 0
-            while True:
-                chunk = src.read(1024 * 1024)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > REMOTE_IMAGE_MAX_BYTES:
-                    raise OSError(
-                        f'公式 SVG 超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
-                dst.write(chunk)
-        os.replace(tmp_path, cached_path)
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        if os.path.lexists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    src_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    src_fd = os.open(source_path, src_flags)
+    with os.fdopen(src_fd, 'rb') as src:
+        fd, tmp_path = tempfile.mkstemp(
+            dir=cache_dir, prefix='.mdconv-cache-', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'wb') as dst:
+                written = 0
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > REMOTE_IMAGE_MAX_BYTES:
+                        raise OSError(
+                            f'公式 SVG 超过 {REMOTE_IMAGE_MAX_BYTES} 字节上限')
+                    dst.write(chunk)
+            os.replace(tmp_path, cached_path)
+        finally:
+            if os.path.lexists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 def _write_bytes_atomic(path, data):

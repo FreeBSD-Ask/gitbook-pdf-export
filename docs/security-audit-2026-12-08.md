@@ -70,12 +70,14 @@
 
 **原因**：命中持久缓存时直接读取 `cached_path`，未判断是否为普通文件/符号链接/超限；写回缓存用 `shutil.copy()`，目标若是预置符号链接会**跟随链接写穿**（Windows 上无法用 `O_NOFOLLOW` 阻止，实测确认）。`MDCONV_FORMULA_CACHE` 可指向共享目录，属于本地信任边界。
 
-**处置**：
+**处置**（最终实现）：
 
-- 命中前要求 `lexists` 且非符号链接、`S_ISREG`、体积不超过 20 MiB；
-- 写回前若目标为符号链接先 `os.remove()`，再叠加 `_write_bytes()` 的 `O_NOFOLLOW`（POSIX）；
+- 读取（`_read_cached_svg()`）：先拒绝符号链接并用 `realpath` 复核路径，打开时叠加 `O_NOFOLLOW`（POSIX）与 `O_NONBLOCK`（FIFO 不阻塞），再用 `fstat` 复核普通文件，读取长度限制为 `REMOTE_IMAGE_MAX_BYTES + 1` 字节；
+- 写入（`_write_cached_svg()`）：`tempfile.mkstemp()` 创建唯一临时文件（`O_EXCL`，不会打开预置的符号链接/FIFO），1 MiB 分块流式复制并限制 20 MiB，最后 `os.replace()` 原子替换；临时文件在异常路径清理；
+- 缓存条目加格式版本前缀 `v2_`，新旧版本进程不会交叉读到对方写了一半的条目；
+- 缓存命中写 `images_dir` 时用 `_write_bytes_atomic()`（临时文件 + 原子替换），并发读者不会拿到截断图片；
 - `_open_write()` / `_read_bytes()` 统一加 `O_NOFOLLOW`；
-- 回归测试验证“不读链接目标、不写穿链接、超限条目被忽略”。
+- 回归测试验证“不读链接目标、不写穿链接、FIFO 不阻塞、超限条目被忽略且内存受限”。
 
 ### F-05（低，已修复）CI 校验器下载体积
 
@@ -114,7 +116,18 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 | S-05 | 低 | alt 中的 HTML 实体会被双重编码 | **误报**：`escape_attribute()` 的实现是 `escape(unescape(s))`，已验证 `A &amp; B` 保持单次编码 | 不改实现，新增回归测试锁定行为 |
 | S-06 | 中 | 下载失败会在缓存目录残留半成品 | 成立 | `download_fixed_host()` 在超限/写入失败时删除半成品；用假连接新增回归测试 |
 
-修复后本机全量测试：**102 tests OK**（5 项平台跳过）。
+修复后本机全量测试：**103 tests OK**（5 项平台跳过）。
+
+第三轮 `@sourcery-ai review` 报告 4 条（2 中、2 低），复核与处置：
+
+| # | 严重度 | 评论 | 复核结论 | 处置 |
+|---|---|---|---|---|
+| T-01 | 低 | 源文件打开失败时临时文件描述符泄漏，Windows 上无法删除 | 成立 | 先打开源文件再创建临时文件，`with` 管理源句柄 |
+| T-02 | 中 | 超大缓存测试只有 70 字节，无法发现“整体读入后拒绝” | 成立 | 改为 64 MiB 稀疏文件 + `tracemalloc`，断言峰值 < 8 MiB |
+| T-03 | 中 | 下载测试未断言清理前的写入是否超限 | 成立 | 用写入探针记录每次 `tell()`，断言不超过上限 |
+| T-04 | 低 | 报告测试数矛盾（102/103），F-04 描述与最终实现不一致 | 成立 | 统一为 103，并按临时文件 + 原子替换的最终实现重写 F-04 |
+
+最终本机全量测试：**103 tests OK**（5 项平台跳过）。
 
 第二轮 `@sourcery-ai review` 又报告 10 条（1 高、8 中、1 中于测试），复核与处置：
 
@@ -154,7 +167,7 @@ Sourcery 在 PR #51 报告 6 条（5 条标记为阻塞性），逐条复核如�
 
 ## 5. 验证记录
 
-- 单元测试：`python -m unittest discover -s tests` → **102 tests OK**（5 项按平台跳过；审计前 91 项，新增 11 项回归测试）
+- 单元测试：`python -m unittest discover -s tests` → **103 tests OK**（5 项按平台跳过；审计前 91 项，新增 12 项回归测试）
 - CLI：`python mdconv.py -h` → 正常
 - 探针 1：`<script>`、`<svg><script>`、`javascript:` 链接、`title` 注入、单引号远程图、`<video src>` 在 PDF/EPUB/DOCX 中的处置
 - 探针 2：PDF `/Link` 注解的 `/URI javascript:` 与 `/URI file:`；非法端口 CSS `@import` 不再中断 PDF 生成

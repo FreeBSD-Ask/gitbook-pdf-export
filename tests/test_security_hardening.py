@@ -435,19 +435,27 @@ class FormulaCacheHardeningTest(unittest.TestCase):
                              '渲染结果写穿了缓存中的符号链接')
 
     def test_oversized_cache_entry_is_ignored(self):
-        mdconv.REMOTE_IMAGE_MAX_BYTES = 16
+        mdconv.REMOTE_IMAGE_MAX_BYTES = 1024 * 1024
         formula = 'y+2'
         name = self._svg_name(formula)
-        with _fixture_open(os.path.join(self.cache,
-                                        self._cache_name(formula)), 'wb') as f:
-            f.write(b'<svg>' + b'x' * 64)
-        result = mdconv.ensure_formula_svg(
-            formula, self.images, self.cache, 'latex')
+        cache_path = os.path.join(self.cache, self._cache_name(formula))
+        with _fixture_open(cache_path, 'wb') as f:
+            # 稀疏文件：实现若整体读入会分配 64 MiB，读取限长则应只分配约 1 MiB
+            f.truncate(64 * 1024 * 1024)
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            result = mdconv.ensure_formula_svg(
+                formula, self.images, self.cache, 'latex')
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
         self.assertEqual(result, name)
+        self.assertLess(peak, 8 * 1024 * 1024,
+                        '读取超大缓存条目时未限长（内存峰值过高）')
         with _fixture_open(os.path.join(self.images, name), 'rb') as f:
-            data = f.read()
-        self.assertEqual(data, self.RENDERED,
-                         '超限缓存条目被截断后当作公式使用')
+            self.assertEqual(f.read(), self.RENDERED,
+                             '超限缓存条目被当作公式使用')
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), '当前平台没有 mkfifo')
     def test_read_cached_svg_rejects_fifo_without_blocking(self):

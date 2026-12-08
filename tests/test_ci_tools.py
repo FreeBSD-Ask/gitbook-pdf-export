@@ -104,10 +104,12 @@ class DownloadLimitTest(unittest.TestCase):
         self.tmpdir = tempfile.mkdtemp(prefix='mdconv-dl-')
         self._orig_conn = verifier_common.http.client.HTTPSConnection
         self._orig_max = verifier_common.MAX_VERIFY_BYTES
+        self._orig_open_write = verifier_common.open_write
 
     def tearDown(self):
         verifier_common.http.client.HTTPSConnection = self._orig_conn
         verifier_common.MAX_VERIFY_BYTES = self._orig_max
+        verifier_common.open_write = self._orig_open_write
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_oversized_download_removes_partial_file(self):
@@ -135,11 +137,35 @@ class DownloadLimitTest(unittest.TestCase):
 
         verifier_common.http.client.HTTPSConnection = FakeConnection
         verifier_common.MAX_VERIFY_BYTES = 4096
+        writes = []
+        real_open_write = self._orig_open_write
+
+        class SpyFile:
+            def __init__(self, file_obj):
+                self._file = file_obj
+
+            def write(self, data):
+                result = self._file.write(data)
+                writes.append(self._file.tell())
+                return result
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                self._file.close()
+
+        verifier_common.open_write = (
+            lambda *args, **kwargs: SpyFile(
+                real_open_write(*args, **kwargs)))
         dest = os.path.join(self.tmpdir, 'artifact.part')
         with self.assertRaises(OSError):
             verifier_common.download_fixed_host(
                 'https://github.com/x', dest, {'github.com'})
         self.assertFalse(os.path.exists(dest), '超限下载残留了半成品')
+        self.assertTrue(writes, '下载未写入任何数据块')
+        self.assertLessEqual(max(writes), 4096,
+                             '清理前已写入超过上限的数据块')
 
 
 if __name__ == '__main__':
