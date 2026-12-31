@@ -20,6 +20,7 @@ jobs:
   native:
     name: Build on ${{ matrix.display_name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -136,7 +137,8 @@ jobs:
 
   freebsd:
     name: Build on FreeBSD 15.1 (ZFS)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -175,7 +177,8 @@ jobs:
 
   openbsd:
     name: Smoke test on OpenBSD
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     # 无预编译的 lxml/Pillow，pip 需现场编译；镜像缺开发头文件时失败不阻塞发布
     continue-on-error: true
     steps:
@@ -203,7 +206,8 @@ jobs:
 
   netbsd:
     name: Smoke test on NetBSD
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
     # VM 镜像未带 X11 库，pango 依赖的 cairo 装不上；该平台仅作参考，不阻塞发布
     continue-on-error: true
     steps:
@@ -232,6 +236,7 @@ jobs:
   sample-smoke:
     name: Export FreeBSD-Ask sample
     runs-on: ubuntu-26.04
+    timeout-minutes: 30
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -270,7 +275,8 @@ jobs:
     if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || inputs.release_tag != '') }}
     needs:
       - freebsd
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
     permissions:
       contents: write
       actions: read
