@@ -214,7 +214,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Smoke test inside NetBSD VM
-        uses: vmactions/netbsd-vm@95591e4c694c9b657f0e8ecb0497b3b9043d6259 # v1
+        uses: vmactions/netbsd-vm@21339cf88be0feed8dbf0021713e38f0af80efb0 # v1
         with:
           usesh: true
           prepare: |
